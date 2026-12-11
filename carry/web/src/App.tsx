@@ -1,4 +1,4 @@
-import { useStream } from './lib';
+import { useStream, MarketHalted, MarketDelisted, PartialSuspended, Suspended } from './lib';
 
 const WS_URL = import.meta.env.VITE_BACKEND_URL ?? 'ws://localhost:8080';
 
@@ -9,8 +9,37 @@ function fmt(n: number | null, w: number): string {
   return n.toLocaleString(undefined, { minimumFractionDigits: w, maximumFractionDigits: w });
 }
 
+function Ticker({ pair, market, withdrawal }: { pair: string; market: string | undefined; withdrawal: string | undefined }) {
+  const marketPill =
+    market === MarketHalted ? 'halted' : market === MarketDelisted ? 'delisted' : null;
+  const withdrawalPill =
+    withdrawal === PartialSuspended ? 'partial' : withdrawal === Suspended ? 'suspended' : null;
+
+  return (
+    <span className="inline-flex items-center gap-2">
+      {pair}
+      {marketPill && (
+        <span
+          className="rounded-full bg-red-500 px-2 py-0.5 text-xs font-medium text-white"
+          title="market state"
+        >
+          {marketPill}
+        </span>
+      )}
+      {withdrawalPill && (
+        <span
+          className="rounded-full bg-orange-500 px-2 py-0.5 text-xs font-medium text-white"
+          title="withdrawals state"
+        >
+          {withdrawalPill}
+        </span>
+      )}
+    </span>
+  );
+}
+
 function App() {
-  const { latest, open, closed, ready } = useStream(WS_URL);
+  const { latest, open, closed, markets, withdrawals, ready } = useStream(WS_URL);
 
   const quotes = Object.entries(latest)
     .map(([pair, q]) => ({ pair, q, basis: q.basis - 2 * q.cost }))
@@ -52,7 +81,7 @@ function App() {
             </tr>
             {openRows.map(r => (
               <tr key={r.pair}>
-                <td className='px-4 py-2 text-left'>{r.pair}</td>
+                <td className='px-4 py-2 text-left'><Ticker pair={r.pair} market={markets[r.pair]} withdrawal={withdrawals[r.pair]} /></td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.pnl, 1)}</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.basis, 1)}</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.entry, 1)}</td>
@@ -79,7 +108,7 @@ function App() {
             </tr>
             {closedRows.map(r => (
               <tr key={`${r.pair}-${r.exit_at}`}>
-                <td className='px-4 py-2 text-left'>{r.pair}</td>
+                <td className='px-4 py-2 text-left'><Ticker pair={r.pair} market={markets[r.pair]} withdrawal={withdrawals[r.pair]} /></td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.open, 1)}</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.close, 1)}</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(r.pnl, 1)}</td>
@@ -104,7 +133,7 @@ function App() {
             </tr>
             {quotes.map(({ pair, q, basis }) => (
               <tr key={pair}>
-                <td className='px-4 py-2 text-left'>{pair}</td>
+                <td className='px-4 py-2 text-left'><Ticker pair={pair} market={markets[pair]} withdrawal={withdrawals[pair]} /></td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(basis, 1)}</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(q.spot_mid, 5)} ({fmt(q.spot_spread, 1)})</td>
                 <td className='px-4 py-2 text-right tabular-nums'>{fmt(q.fut_mid, 5)} ({fmt(q.fut_spread, 1)})</td>

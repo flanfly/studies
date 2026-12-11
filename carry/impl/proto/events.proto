@@ -4,9 +4,9 @@ package events;
 
 // Raw exchange tick, the root event of the pipeline.
 message Quote {
-  bool is_aggregation = 1;
+  uint64 sent_at = 1; // exchange timestamp
+  uint64 received_at = 2; // receive timestamp
 
-  uint64 observed_at = 2; // bar close time
   string pair = 3;
   string instrument = 4;
 
@@ -17,107 +17,108 @@ message Quote {
   uint64 ask_qty = 8;
 }
 
-// Spot/futures basis snapshot (the `Basis` struct, served on `/q`).
-message Basis {
-  bool is_aggregation = 1;
-
-  uint64 observed_at = 2; // bar close time
-  string pair = 3;
-
-  double basis = 4;
-  double cost = 5;
-
-  double spot_bid = 6;
-  double spot_ask = 7;
-  double spot_mid = 8;
-  double spot_spread = 9;
-
-  double fut_bid = 10;
-  double fut_ask = 11;
-  double fut_mid = 12;
-  double fut_spread = 13;
-}
-
-// ARMA deviation signal (the `Signal` struct, served on `/s`).
-message Signal {
-  uint64 window_start = 1; // timestamp
-  uint64 window_end = 2; // timestamp
+// Order change event from the exchange
+message Order {
+  uint64 sent_at = 1; // exchange timestamp
+  uint64 received_at = 2; // receive timestamp
 
   string pair = 3;
+  string instrument = 4;
 
-  double deviation = 4;
-  double cost = 5;
-  double basis = 6;
+  // XXX
 }
 
-// A position is opened on a signal crossing the entry threshold.
-message Open {
-  string pair = 1;
-  double basis = 2;
-  double cost = 3;
-  double deviation = 4;
+// Trade event from the exchange
+message Trade {
+  uint64 sent_at = 1; // exchange timestamp
+  uint64 received_at = 2; // receive timestamp
+
+  string pair = 3;
+  string instrument = 4;
+
+  // XXX
 }
 
-// Position closed after the holding period.
-message Close {
-  string pair = 1;
+// Trade event from the exchange
+message Position {
+  uint64 sent_at = 1; // exchange timestamp
+  uint64 received_at = 2; // receive timestamp
 
-  uint64 entry_at = 2;
-  double entry_basis = 3;
-  double entry_deviation = 4;
-  double entry_cost = 5;
+  string pair = 3;
+  string instrument = 4;
 
-  // exit_at is the event timestamp (close time)
-  uint64 exit_at = 9;
-  double exit_basis = 6;
-  double exit_cost = 7;
-  double exit_deviation = 8;
+  // XXX
 }
 
-message Universe {
-  message Market {
-    message Asset {
-      enum State {
-        STATE_UNSPECIFIED = 0;
-        STATE_OPEN = 1;
-        STATE_WITHDRAWALS_SUSPENDED = 2;
-        STATE_HALTED = 3;
-        STATE_DELISTED = 4;
-      }
-
-      string pair = 1;
-      string instrument = 2;
-      State state = 3;
+message Market {
+  message Entry {
+    enum State {
+      UNSPECIFIED = 0;
+      OPEN = 1;
+      HALTED = 2;
+      REDUCE_ONLY = 4;
     }
 
-    string exchange = 1;
-    string kind = 2;
+    enum Fee {
+      UNSPECIFIED_FEE = 0;
+      BASE = 1;
+      QUOTE = 2;
+      ITCHY_AND_SCRATCHY_MONEY = 3;
+    }
 
-    uint32 messages_per_second = 3;
-    uint32 subscriptions_per_connection = 4;
+    string asset = 1;
+    string instrument = 2;
+    State state = 3;
 
-    repeated Asset assets = 5;
+    Fee fee = 9;
+    string maker_fee = 10;
+    string taker_fee = 11;
+
+    string minimum_lot = 5;
+    string lot_increment = 4;
+    string minimum_notational = 7;
+    string tick_size = 6;
+
+    string multiplier = 8;
   }
 
-  repeated Market markets = 1;
+  message Rules {
+    uint32 messages_per_second = 3;
+    uint32 subscriptions_per_connection = 4;
+  }
+
+  Rules rules = 7;
+  repeated Entry entries = 5;
+}
+
+message Network {
+  message Entry {
+    enum State {
+      UNSPECIFIED = 0;
+      OPEN = 1;
+      PARTIAL_SUSPENDED = 2;
+      SUSPENDED = 3;
+    }
+
+    string asset = 1;
+
+    State state = 3;
+  }
+
+  repeated Entry entries = 2;
 }
 
 message Event {
   string id = 1;
   uint64 timestamp = 2;
 
-  oneof payload {
-    Quote quote = 3;
-    Basis basis = 4;
-    Signal signal = 5;
-    Open open_position = 6;
-    Close close_position = 7;
-    Universe universe = 8;
+  oneof inner {
+    Market market = 3;
+    Network network = 4;
+    Quote quote = 5;
+    // Funding funding = 4;
+    // Settlement settlement = 5;
+    Order order = 8;
+    Trade trade = 9;
   }
-}
-
-// A batch of events committed at the same time (e.g. one flush interval).
-message Frame {
-  uint64 timestamp = 1;
-  repeated Event events = 2;
 }

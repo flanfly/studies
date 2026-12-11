@@ -1,6 +1,4 @@
-use core::fmt;
 use std::array::from_fn;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::Hash;
@@ -8,10 +6,11 @@ use std::io::Write;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
+use futures::future::select_all;
 use log::{error, info, warn};
 
 use axum::Router;
@@ -24,8 +23,9 @@ use futures::stream;
 use futures::stream::{BoxStream, FuturesUnordered, SelectAll, Stream, StreamExt};
 use futures::try_join;
 
-use chrono::DateTime;
+use chrono::{Date, DateTime};
 
+use polars::chunked_array::collect;
 use serde::Serialize;
 use serde_json::json;
 
@@ -33,107 +33,50 @@ use anyhow::Result;
 
 use simba::simd::{SimdValue, f64x8};
 
-use tokio::select;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
-use tokio::time::sleep;
+use tokio::time::{self, sleep};
+use tokio::{select, spawn};
 use tokio_util::sync::CancellationToken;
 
 use prost::Message;
 
-type Str = Cow<'static, str>;
+mod events;
 
-mod pb {
-    include!(concat!(env!("OUT_DIR"), "/events.rs"));
-}
-use pb::{
-    Basis as PbBasis, Close as PbClose, Event, Open as PbOpen, Signal as PbSignal, Universe,
-    event::Payload, universe::Market,
-};
+mod adapters;
+use adapters::kucoin::{subscribe_kucoin_bbo, subscribe_kucoin_market, subscribe_kucoin_network};
+use adapters::mexc::{subscribe_mexc_bbo, subscribe_mexc_market, subscribe_mexc_network};
 
-mod cex;
-use cex::{kucoin_exchange_state, mexc_exchange_state, subscribe_kucoin_bbo, subscribe_mexc_bbo};
+//mod trade;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Spot,
-    Future,
-}
+mod orders;
+use orders::OurOrder;
 
-impl Kind {
-    pub fn to_str(&self) -> &'static str {
-        match self {
-            Kind::Spot => "spot",
-            Kind::Future => "fut",
-        }
-    }
+mod state;
+use state::{Asset, Direction, Instrument, Kind, Market, MarketMode, Pair, PairMode, Venue};
+
+#[derive(Default)]
+struct Context {
+    pub config: Configuration,
+    pub client: reqwest::Client,
+    pub cancel: CancellationToken,
 }
 
-// venue-specific identifer: <kind>:<venue>:<symbol>
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct Instrument(Str);
+pub type ContextRef = Arc<Context>;
 
-impl Instrument {
-    pub fn new(kind: Kind, venue: impl AsRef<str>, symbol: impl AsRef<str>) -> Self {
-        Self(format!("{}:{}:{}", kind.to_str(), venue.as_ref(), symbol.as_ref()).into())
-    }
-    pub fn kind(&self) -> Kind {
-        if self.0.starts_with("fut:") {
-            Kind::Future
-        } else if self.0.starts_with("spot:") {
-            Kind::Spot
-        } else {
-            panic!("invalid instrument {}", self.0);
-        }
-    }
-}
+#[derive(Default)]
+pub struct Configuration {
+    mexc_access_key: String,
+    mexc_secret_key: String,
 
-impl ToString for Instrument {
-    fn to_string(&self) -> String {
-        self.0.to_string()
-    }
-}
+    // kucoin
+    handshake_timeout: Duration, // = StdDuration::from_secs(10);
+    max_attempts: usize,         // = 3;
 
-// global pair identifer: btc, eth,...
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize)]
-struct Pair(Str);
-
-impl ToString for Pair {
-    fn to_string(&self) -> String {
-        self.0.to_string()
-    }
-}
-
-// ms unix utc timestamp
-#[derive(Default, Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct Timestamp(u64);
-
-impl Timestamp {
-    pub fn now() -> Result<Self> {
-        Ok(Self(
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
-        ))
-    }
-
-    pub fn masked_min(&self) -> Self {
-        Timestamp((self.0 / 60_000) * 60_000)
-    }
-
-    pub fn ms(&self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for Timestamp {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let dt = DateTime::from_timestamp_millis(self.0 as i64);
-        let dtstr = dt
-            .expect("invalid timestamp")
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-
-        write!(f, "{}", dtstr)
-    }
+    // how much to improve vs. the top of book. 0.0 is bid/ask, 1.0 is crossing the spread
+    spread_capture: f64,
+    // number of ticks our limit price can be away from the bid/ask before we improve it
+    price_tol: usize,
 }
 
 #[derive(Parser)]
@@ -149,8 +92,41 @@ enum Command {
     Live,
 }
 
+// Load the nearest `.env` walking up from the cwd (the repo root one).
+// Values are read literally: dotenvy does `${VAR}` substitution and chokes on
+// secrets that happen to contain `${`.
+fn load_env() {
+    let mut dir = std::env::current_dir().ok();
+    while let Some(d) = dir {
+        let path = d.join(".env");
+        if path.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let Some((key, value)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let key = key.trim();
+                    let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if key.is_empty() || std::env::var_os(key).is_some() {
+                        continue;
+                    }
+                    // SAFETY: called once at startup, before threads read the env
+                    unsafe { std::env::set_var(key, value) };
+                }
+            }
+            break;
+        }
+        dir = d.parent().map(std::path::Path::to_path_buf);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    load_env();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     // rustls has both `ring` (polars) and `aws-lc-rs` (reqwest) compiled in;
     // pick one explicitly or the websocket TLS handshake panics.
@@ -161,10 +137,143 @@ async fn main() -> Result<()> {
     }
 }
 
+fn derive_universe(
+    ctx: ContextRef,
+    kc_net: watch::Receiver<events::Network>,
+    mc_net: watch::Receiver<events::Network>,
+    kc_mkt: watch::Receiver<events::Market>,
+    mc_mkt: watch::Receiver<events::Market>,
+) -> watch::Receiver<HashSet<Pair>> {
+    let (mut tx, rx) = watch::channel(Default::default());
+
+    spawn(async move {
+        loop {
+            select! {
+                _ = kc_net.changed() => {}
+                _ = mc_net.changed() => {}
+                _ = kc_mkt.changed() => {}
+                _ = mc_mkt.changed() => {}
+                _ = ctx.cancel.cancelled() => return,
+            }
+
+            let kc_net = kc_net.borrow();
+            let mc_net = mc_net.borrow();
+            let kc_mkt = kc_mkt.borrow();
+            let mc_mkt = mc_mkt.borrow();
+
+            let a: HashSet<Asset> = kc_mkt
+                .entries
+                .iter()
+                .map(|n| Asset::from(n.asset.as_str()))
+                .collect::<HashSet<Asset>>()
+                .intersection(mc_mkt.entries.iter().map(|m| Asset::from(m.asset.as_str())))
+                .copied()
+                .collect();
+            let mut u = HashSet::<Pair>::with_capacity(a.len());
+
+            for a in a.into_iter() {
+                let Some(kc_net) = kc_net.entries.iter().find(|n| n.asset == a.as_str()) else {
+                    continue;
+                };
+                let Some(mc_net) = mc_net.entries.iter().find(|n| n.asset == a.as_str()) else {
+                    continue;
+                };
+                let Some(kc_mkt) = kc_mkt.entries.iter().find(|n| n.asset == a.as_str()) else {
+                    continue;
+                };
+                let Some(mc_mkt) = mc_mkt.entries.iter().find(|n| n.asset == a.as_str()) else {
+                    continue;
+                };
+
+                let Ok(spot) = Market::new(mc_mkt, mc_net) else {
+                    error!("cannot construct market for {a}");
+                    continue;
+                };
+                let Ok(fut) = Market::new(kc_mkt, kc_net) else {
+                    error!("cannot construct market for {a}");
+                    continue;
+                };
+
+                u.insert(Pair {
+                    asset: a,
+                    mode: PairMode::Active,
+                    spot: spot,
+                    futures: fut,
+                });
+            }
+
+            tx.send_if_modified(|e| {
+                if *e != u {
+                    *e = u;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    });
+
+    rx
+}
+
 async fn live() -> Result<()> {
-    let exchange_update = StdDuration::from_hours(4);
-    let timescale = StdDuration::from_mins(10);
-    let holding = StdDuration::from_hours(3);
+    let ctx: ContextRef = Context {
+        config: Configuration {
+            spread_capture: 0.5,
+            price_tol: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .into();
+
+    let exchange_update = Duration::from_hours(4);
+    let timescale = Duration::from_mins(10);
+    let holding = Duration::from_hours(3);
+
+    let poll = Duration::from_mins(5);
+
+    // trading universe
+    let kc_net = subscribe_kucoin_network(ctx.clone(), time::interval(poll));
+    let mc_net = subscribe_mexc_network(ctx.clone(), time::interval(poll));
+
+    let kc_mkt = subscribe_kucoin_market(ctx.clone(), time::interval(poll));
+    let mc_mkt = subscribe_mexc_market(ctx.clone(), time::interval(poll));
+
+    let univ = derive_universe(ctx.clone(), kc_net, mc_net, kc_mkt.clone(), mc_mkt);
+
+    // market updates
+    let kc_bbo = subscribe_kucoin_bbo(ctx.clone(), kc_mkt, univ);
+    /*
+    let mc_bbo: mpsc::Receiver<events::Quote> = subscribe_mexc_bbo(univ, cancel);
+
+    let bbo: watch::Receiver<HashMap<Pair, Book>> = derive_book(kc_bbo, mc_bbo, cancel);
+
+    let kc_exec: mpsc::Receiver<Event> = subscribe_kucoin_execution(tickers, cancel);
+    let mc_exec: mpsc::Receiver<Event> = subscribe_mexc_execution(tickers, cancel);
+
+    let order_clock = clock(StdDuration::from_millis(500));
+    // kucoin, mexc
+    let orders: watch::Receiver<HashMap<Pair, (Vec<Order>, Vec<Order>)>> =
+        derive_orders(kc_exec, mc_exec, order_clock);
+
+    let slow_clock: watch::Receiver<DateTime<Utc>> = clock(timescale);
+    let basis: watch::Receiver<HashMap<Pair, [f64; WINDOW]>> =
+        derive_basis_signals(slow_clock, univ, kc_bbo, mc_bbo);
+
+    // kucoin, mexc
+    let target: watch::Receiver<HashMap<Pair, (Decimal, Decimal)>> =
+        derive_positions(slow_clock, univ, basis);
+
+    let (kucoin, mexc): (mpsc::Receiver<Command>, mpsc::Receiver<Command>) =
+        derive_commands(target, orders);
+
+    send_kucoin_commands(kucoin);
+    send_mexc_commands(kucoin);
+
+    let updates = derive_frontend_updates(bbo, basis, target, orders);
+
+    send_updates(updates);
 
     // An empty source that is closed when Ctrl-C is received. Ending it
     // finalizes every downstream stage, so `live` can return.
@@ -210,7 +319,7 @@ async fn live() -> Result<()> {
         }
     }
 
-    j.abort();
+    j.abort();*/
     Ok(())
 }
 
@@ -218,7 +327,7 @@ fn mkid() -> String {
     static ID: AtomicU64 = AtomicU64::new(1);
     ID.fetch_add(1, Ordering::Relaxed).to_string()
 }
-
+/*
 fn subscribe_exchange_state<S>(interval: StdDuration, strm: S) -> impl Stream<Item = Result<Event>>
 where
     S: Stream<Item = Result<Event>>,
@@ -239,11 +348,31 @@ where
                 }
 
                 _ = clock.tick() => {
-                    let joined = try_join!(kucoin_exchange_state(), mexc_exchange_state());
-                    let Ok((kucoin_assets, (mexc_assets, mexc_rate_limit))) = joined else {
+                    let joined = try_join!(
+                        kucoin_exchange_state(),
+                        mexc_exchange_state(),
+                        kucoin_withdrawl_state(),
+                        mexc_withdrawl_state(),
+                    );
+                    let Ok((
+                        kucoin_assets,
+                        (mexc_assets, mexc_rate_limit),
+                        kucoin_withdrawals,
+                        mexc_withdrawals,
+                    )) = joined else {
                         error!("exchange state failed");
                         continue;
                     };
+
+                    let mut withdrawals = HashMap::<String, WithdrawalsState>::default();
+                    for w in kucoin_withdrawals.into_iter().chain(mexc_withdrawals) {
+                        let state = WithdrawalsState::try_from(w.state)
+                            .unwrap_or(WithdrawalsState::Unspecified);
+                        withdrawals
+                            .entry(w.pair)
+                            .and_modify(|s| *s = s.join(&state))
+                            .or_insert(state);
+                    }
 
                     let kucoin_mkt = Market{
                         exchange: "kucoin".to_string(),
@@ -265,6 +394,10 @@ where
                         timestamp: Timestamp::now().unwrap_or_default().ms(),
                         payload: Some(Payload::Universe(Universe{
                             markets: vec![kucoin_mkt, mexc_mkt],
+                            withdrawals: withdrawals
+                                .into_iter()
+                                .map(|(pair, state)| Withdrawals { pair, state: state as i32 })
+                                .collect(),
                         })),
                     };
                 }
@@ -931,8 +1064,9 @@ where
             yield Event{
                 id: mkid(),
                 timestamp: Timestamp::now().unwrap_or_default().ms(),
-                payload: Some(Payload::Basis(PbBasis{
+                payload: Some(Payload::Basis(Basis{
                     is_aggregation: q.is_aggregation,
+                    withdrawals_suspended: false,
                     observed_at: row.ts.ms(),
                     pair: pair.to_string(),
                     basis: row.basis,
@@ -1132,7 +1266,7 @@ where
                                     yield Event{
                                         id: mkid(),
                                         timestamp: now.ms(),
-                                        payload: Some(Payload::Signal(PbSignal{
+                                        payload: Some(Payload::Signal(Signal{
                                             window_start: aux.observed_at.ms().saturating_sub((W as u64 - 1) * bar_ms),
                                             window_end: aux.observed_at.ms(),
                                             deviation: net_dev,
@@ -1217,9 +1351,13 @@ where
 
 struct ServeState {
     cancel: CancellationToken,
-    latest: Mutex<HashMap<String, PbBasis>>,
-    open: Mutex<HashMap<String, PbOpen>>,
-    closed: Mutex<Vec<PbClose>>,
+    latest: Mutex<HashMap<String, Basis>>,
+    open: Mutex<HashMap<String, Open>>,
+    closed: Mutex<Vec<Close>>,
+    // market state per pair (proto `MarketState`), joined across venues
+    markets: Mutex<HashMap<String, String>>,
+    // withdrawal state per pair (proto `WithdrawalsState`)
+    withdrawals: Mutex<HashMap<String, String>>,
 }
 
 fn serve<S>(strm: S) -> (impl Stream<Item = Result<Event>>, Router)
@@ -1234,6 +1372,8 @@ where
         latest: Mutex::new(HashMap::new()),
         open: Mutex::new(HashMap::new()),
         closed: Mutex::new(Vec::new()),
+        markets: Mutex::new(HashMap::new()),
+        withdrawals: Mutex::new(HashMap::new()),
     });
     let ws_handler = move |ws: WebSocketUpgrade, State(state): State<Arc<ServeState>>| async move {
         ws.on_upgrade(move |mut socket| async move {
@@ -1242,11 +1382,15 @@ where
                     let latest = state.latest.lock().unwrap();
                     let open = state.open.lock().unwrap();
                     let closed = state.closed.lock().unwrap();
+                    let markets = state.markets.lock().unwrap();
+                    let withdrawals = state.withdrawals.lock().unwrap();
 
                     json!({
                         "latest": &*latest,
                         "open": &*open,
                         "closed": &*closed,
+                        "markets": &*markets,
+                        "withdrawals": &*withdrawals,
                     })
                     .to_string()
                 };
@@ -1283,6 +1427,31 @@ where
                 }
                 Some(Payload::Basis(b)) if !b.is_aggregation => {
                     state.latest.lock().unwrap().insert(b.pair.clone(), b.clone());
+                }
+                Some(Payload::Universe(u)) => {
+                    // join market states across venues, keyed by pair
+                    let mut markets = HashMap::<String, MarketState>::default();
+                    for m in &u.markets {
+                        for a in &m.assets {
+                            let state =
+                                MarketState::try_from(a.state).unwrap_or(MarketState::Unspecified);
+                            markets
+                                .entry(a.pair.clone())
+                                .and_modify(|s| *s = s.join(&state))
+                                .or_insert(state);
+                        }
+                    }
+                    let mut served = state.markets.lock().unwrap();
+                    served.clear();
+                    served.extend(markets.into_iter().map(|(pair, s)| (pair, s.as_snake().to_string())));
+
+                    let mut withdrawals = state.withdrawals.lock().unwrap();
+                    withdrawals.clear();
+                    for w in &u.withdrawals {
+                        let state = WithdrawalsState::try_from(w.state)
+                            .unwrap_or(WithdrawalsState::Unspecified);
+                        withdrawals.insert(w.pair.clone(), state.as_snake().to_string());
+                    }
                 }
                 _ => {}
             }
@@ -1417,6 +1586,13 @@ enum Position {
 }
 */
 
+struct SimPrice {
+    spot_bid: f64,
+    spot_ask: f64,
+    fut_bid: f64,
+    fut_ask: f64,
+}
+
 fn simulate<S>(holding: StdDuration, strm: S) -> impl Stream<Item = Result<Event>>
 where
     S: Stream<Item = Result<Event>>,
@@ -1425,72 +1601,79 @@ where
         let holding_ms = holding.as_millis() as u64;
         let mut strm = pin!(strm);
         let mut book = HashMap::<Pair,SimPosition>::default();
+        let mut prices = HashMap::<Pair,SimPrice>::default();
 
         while let Some(r) = strm.next().await {
             let ev = r?;
 
-            if let Some(Payload::Signal(sig)) = &ev.payload {
-                let pair = Pair(sig.pair.clone().into());
-                let now = Timestamp(sig.window_end);
-                let pos = book.keys().cloned().collect::<Box<[_]>>();
+            match &ev.payload {
+                Some(Payload::Basis(_sig)) => {}
+                Some(Payload::Signal(sig)) => {
+                    let pair = Pair(sig.pair.clone().into());
+                    let now = Timestamp(sig.window_end);
+                    let pos = book.keys().cloned().collect::<Box<[_]>>();
 
-                // close positions held past the holding period
-                for pair in pos {
-                    if now.ms() <= book[&pair].entry_ts.ms() + holding_ms {
-                        continue;
+                    // close positions held past the holding period
+                    for pair in pos {
+                        if now.ms() <= book[&pair].entry_ts.ms() + holding_ms {
+                            continue;
+                        }
+
+                        let pos = book.remove(&pair).unwrap();
+                        yield Event{
+                            id: mkid(),
+                            timestamp: now.ms(),
+                            payload: Some(Payload::ClosePosition(Close{
+                                pair: pair.to_string(),
+                                entry_at: pos.entry_ts.ms(),
+                                entry_basis: pos.entry_basis,
+                                entry_deviation: pos.entry_deviation,
+                                entry_cost: pos.entry_cost,
+                                exit_at: now.ms(),
+                                exit_basis: pos.last_basis,
+                                exit_cost: pos.last_cost,
+                                exit_deviation: pos.last_deviation,
+                                ..Default::default()
+                            })),
+                        };
                     }
 
-                    let pos = book.remove(&pair).unwrap();
-                    yield Event{
-                        id: mkid(),
-                        timestamp: now.ms(),
-                        payload: Some(Payload::ClosePosition(PbClose{
-                            pair: pair.to_string(),
-                            entry_at: pos.entry_ts.ms(),
-                            entry_basis: pos.entry_basis,
-                            entry_deviation: pos.entry_deviation,
-                            entry_cost: pos.entry_cost,
-                            exit_at: now.ms(),
-                            exit_basis: pos.last_basis,
-                            exit_cost: pos.last_cost,
-                            exit_deviation: pos.last_deviation,
-                        })),
-                    };
-                }
+                    // open
+                    if !book.contains_key(&pair) {
+                        let pos = SimPosition{
+                            entry_basis: sig.basis,
+                            entry_ts: now,
+                            entry_cost: sig.cost,
+                            entry_deviation: sig.deviation,
+                            last_basis: sig.basis,
+                            last_ts: now,
+                            last_cost: sig.cost,
+                            last_deviation: sig.deviation,
+                        };
+                        book.insert(pair.clone(), pos);
 
-                // open
-                if !book.contains_key(&pair) {
-                    let pos = SimPosition{
-                        entry_basis: sig.basis,
-                        entry_ts: now,
-                        entry_cost: sig.cost,
-                        entry_deviation: sig.deviation,
-                        last_basis: sig.basis,
-                        last_ts: now,
-                        last_cost: sig.cost,
-                        last_deviation: sig.deviation,
-                    };
-                    book.insert(pair.clone(), pos);
+                        yield Event{
+                            id: mkid(),
+                            timestamp: now.ms(),
+                            payload: Some(Payload::OpenPosition(Open{
+                                pair: pair.to_string(),
+                                basis: sig.basis,
+                                cost: sig.cost,
+                                deviation: sig.deviation,
+                                ..Default::default()
+                            })),
+                        };
+                    }
 
-                    yield Event{
-                        id: mkid(),
-                        timestamp: now.ms(),
-                        payload: Some(Payload::OpenPosition(PbOpen{
-                            pair: pair.to_string(),
-                            basis: sig.basis,
-                            cost: sig.cost,
-                            deviation: sig.deviation,
-                        })),
-                    };
+                    // update running position
+                    if let Some(pos) = book.get_mut(&pair) {
+                        pos.last_ts = now;
+                        pos.last_basis = sig.basis;
+                        pos.last_deviation = sig.deviation;
+                        pos.last_cost = sig.cost;
+                    }
                 }
-
-                // update running position
-                if let Some(pos) = book.get_mut(&pair) {
-                    pos.last_ts = now;
-                    pos.last_basis = sig.basis;
-                    pos.last_deviation = sig.deviation;
-                    pos.last_cost = sig.cost;
-                }
+                _ => {}
             }
 
             // pass every event through unchanged
@@ -1618,4 +1801,5 @@ where
 
     (strm, app)
 }
+*/
 */

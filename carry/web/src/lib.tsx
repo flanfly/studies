@@ -39,14 +39,26 @@ export type Close = {
   exit_deviation: number;
 };
 
+// proto `MarketState` values
+export const MarketHalted = 'market_state_halted';
+export const MarketDelisted = 'market_state_delisted';
+
+// proto `WithdrawalsState` values
+export const PartialSuspended = 'withdrawals_state_partial_suspended';
+export const Suspended = 'withdrawals_state_suspended';
+
 export type Stream = {
   latest: Record<string, Basis>;
   open: Record<string, Open>;
   closed: Close[];
+  // market state per pair (proto `MarketState`)
+  markets: Record<string, string>;
+  // withdrawal state per pair (proto `WithdrawalsState`)
+  withdrawals: Record<string, string>;
 };
 
 export function useStream(url: string) {
-  const [stream, setStream] = useState<Stream>({ latest: {}, open: {}, closed: [] });
+  const [stream, setStream] = useState<Stream>({ latest: {}, open: {}, closed: [], markets: {}, withdrawals: {} });
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
@@ -62,6 +74,8 @@ export function useStream(url: string) {
         latest: msg.latest ?? {},
         open: msg.open ?? {},
         closed: msg.closed ?? [],
+        markets: msg.markets ?? {},
+        withdrawals: msg.withdrawals ?? {},
       });
     });
     return () => ws.close();
