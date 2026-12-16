@@ -1,0 +1,62 @@
+syntax = "proto3";
+
+package api;
+
+// Spot/futures basis snapshot (the `Basis` struct, served on `/q`).
+message Basis {
+  bool is_aggregation = 1;
+  bool withdrawals_suspended = 14;
+
+  uint64 observed_at = 2; // bar close time
+  string pair = 3;
+
+  double basis = 4;
+  double cost = 5;
+
+  double spot_bid = 6;
+  double spot_ask = 7;
+  double spot_mid = 8;
+  double spot_spread = 9;
+
+  double fut_bid = 10;
+  double fut_ask = 11;
+  double fut_mid = 12;
+  double fut_spread = 13;
+}
+
+// A position is opened on a signal crossing the entry threshold.
+message Open {
+  string pair = 1;
+  double basis = 2;
+  double cost = 3;
+  double deviation = 4;
+
+  double entry_spot_price = 5;
+  double entry_spot_fee = 6;
+  double entry_fut_price = 7;
+  double entry_fut_fee = 8;
+}
+
+// Position closed after the holding period.
+message Close {
+  string pair = 1;
+
+  uint64 entry_at = 2;
+  double entry_basis = 3;
+  double entry_deviation = 4;
+  double entry_cost = 5;
+  double entry_spot_price = 10;
+  double entry_spot_fee = 11;
+  double entry_fut_price = 12;
+  double entry_fut_fee = 13;
+
+  // exit_at is the event timestamp (close time)
+  uint64 exit_at = 9;
+  double exit_basis = 6;
+  double exit_cost = 7;
+  double exit_deviation = 8;
+  double exit_spot_price = 14;
+  double exit_spot_fee = 15;
+  double exit_fut_price = 16;
+  double exit_fut_fee = 17;
+}
