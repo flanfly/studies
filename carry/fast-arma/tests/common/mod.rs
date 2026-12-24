@@ -19,7 +19,8 @@ pub struct Header {
 
 #[derive(Deserialize)]
 pub struct Row {
-    pub x: f64,
+    /// Observation; `null` encodes a missing (`NaN`) value.
+    pub x: Option<f64>,
     pub dbic: Option<f64>,
     /// CSS estimate for the window starting at this observation (empty when
     /// the observation has no window fit).
@@ -44,7 +45,10 @@ impl TestCase {
     }
 
     pub fn obs(&self) -> Box<[f64]> {
-        self.body.iter().map(|r| r.x).collect()
+        self.body
+            .iter()
+            .map(|r| r.x.unwrap_or(f64::NAN))
+            .collect()
     }
 
     /// Per-observation delta BIC, with `NaN` where no window fit exists.

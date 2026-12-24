@@ -32,25 +32,50 @@ pub struct Configuration {
     pub overrides: HashMap<(Venue, String), Asset>,
 }
 
-/// MEXC credentials.
-#[derive(Debug, Default, Deserialize)]
+/// MEXC credentials and polling cadence.
+#[derive(Debug, Deserialize)]
 pub struct Mexc {
     pub access_key: String,
     pub secret_key: String,
+    /// How often to refresh market metadata.
+    #[serde(default = "default_poll_interval", deserialize_with = "human_duration")]
+    pub markets_poll_interval: Duration,
+    /// How often to refresh network metadata.
+    #[serde(default = "default_poll_interval", deserialize_with = "human_duration")]
+    pub networks_poll_interval: Duration,
 }
 
-/// KuCoin handshake timing.
+impl Default for Mexc {
+    fn default() -> Self {
+        Self {
+            access_key: String::new(),
+            secret_key: String::new(),
+            markets_poll_interval: default_poll_interval(),
+            networks_poll_interval: default_poll_interval(),
+        }
+    }
+}
+
+/// KuCoin handshake timing and polling cadence.
 #[derive(Debug, Deserialize)]
 pub struct Kucoin {
     /// How long to wait for the WS hello message, e.g. `"10s"`.
     #[serde(default = "default_handshake_timeout", deserialize_with = "human_duration")]
     pub handshake_timeout: Duration,
+    /// How often to refresh market metadata.
+    #[serde(default = "default_poll_interval", deserialize_with = "human_duration")]
+    pub markets_poll_interval: Duration,
+    /// How often to refresh network metadata.
+    #[serde(default = "default_poll_interval", deserialize_with = "human_duration")]
+    pub networks_poll_interval: Duration,
 }
 
 impl Default for Kucoin {
     fn default() -> Self {
         Self {
             handshake_timeout: default_handshake_timeout(),
+            markets_poll_interval: default_poll_interval(),
+            networks_poll_interval: default_poll_interval(),
         }
     }
 }
@@ -128,6 +153,9 @@ pub struct Analysis {
     /// the fit is refreshed.
     #[serde(default = "default_arma_window")]
     pub arma_window: ArmaWindow,
+    /// In-flight ARMA fits allowed per CPU, e.g. `2`.
+    #[serde(default = "default_arma_concurrency")]
+    pub arma_concurrency: usize,
 }
 
 impl Default for Analysis {
@@ -138,6 +166,7 @@ impl Default for Analysis {
             timescale: default_timescale(),
             mean_window: default_mean_window(),
             arma_window: default_arma_window(),
+            arma_concurrency: default_arma_concurrency(),
         }
     }
 }
@@ -272,6 +301,10 @@ fn default_handshake_timeout() -> Duration {
     Duration::from_secs(10)
 }
 
+fn default_poll_interval() -> Duration {
+    Duration::from_mins(10)
+}
+
 fn default_log_level() -> log::Level {
     log::Level::Info
 }
@@ -322,6 +355,10 @@ fn default_arma_window() -> ArmaWindow {
         min: Duration::from_hours(24),
         max: Duration::from_hours(24 * 14),
     }
+}
+
+fn default_arma_concurrency() -> usize {
+    1
 }
 
 fn default_max_absolute_basis_bps() -> f64 {

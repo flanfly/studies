@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use governor::{Quota, RateLimiter};
 use hmac::{Hmac, Mac};
@@ -443,7 +443,7 @@ pub fn subscribe_mexc_market(
                         log::debug!("mexc: market updated");
                     }
                 }
-                Err(err) => error!("subscribe_mexc_market(): {err}"),
+                Err(err) => error!("subscribe_mexc_market(): {err:#}"),
             }
 
             select! {
@@ -582,7 +582,7 @@ pub fn subscribe_mexc_network(
                         log::debug!("mexc: network updated");
                     }
                 }
-                Err(err) => error!("subscribe_mexc_network(): {err}"),
+                Err(err) => error!("subscribe_mexc_network(): {err:#}"),
             }
 
             select! {

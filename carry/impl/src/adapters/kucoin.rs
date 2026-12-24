@@ -1,9 +1,8 @@
-use std::collections::btree_set::Intersection;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use governor::{Quota, RateLimiter};
 use log::{debug, error, warn};
@@ -236,7 +235,11 @@ pub(crate) fn subscribe_kucoin_bbo(
         'outer: loop {
             let mut js = task::JoinSet::default();
             let mut batches = HashMap::<task::Id, Vec<Pair>>::default();
-            let mut queue = univ.borrow_and_update().values().cloned().collect::<Vec<_>>();
+            let mut queue = univ
+                .borrow_and_update()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
             let mut rules = mkt
                 .wait_for(|mkt| mkt.rules.is_some())
                 .await
@@ -286,7 +289,7 @@ pub(crate) fn subscribe_kucoin_bbo(
                             continue 'outer;
                         }
 
-                        Err(err) => return,
+                        Err(_) => return,
                     },
 
                     res = mkt.changed() => match res {
@@ -370,7 +373,7 @@ pub fn subscribe_kucoin_market(
                         debug!("kucoin: market updated");
                     }
                 }
-                Err(err) => error!("subscribe_kucoin_market(): {err}"),
+                Err(err) => error!("subscribe_kucoin_market(): {err:#}"),
             }
 
             select! {
@@ -532,7 +535,7 @@ pub fn subscribe_kucoin_network(
                         debug!("kucoin: network updated");
                     }
                 }
-                Err(err) => error!("subscribe_kucoin_network(): {err}"),
+                Err(err) => error!("subscribe_kucoin_network(): {err:#}"),
             }
 
             select! {

@@ -13,7 +13,8 @@ where
 {
     pub sse: T,
     pub sse_null: T,
-    pub num_residuals: usize,
+    /// Number of residuals actually used, counted per lane.
+    pub num_residuals: T,
     pub num_parameters: usize,
     pub converged: T::SimdBool,
 }
@@ -23,10 +24,29 @@ where
     T: SimdRealField + Copy,
 {
     pub fn delta_bic(&self) -> T {
-        let m = self.num_residuals as f64;
-        T::from_subset(&m) * (self.sse_null / self.sse).simd_ln()
-            - T::from_subset(&(self.num_parameters as f64 * m.ln()))
+        self.num_residuals * (self.sse_null / self.sse).simd_ln()
+            - T::from_subset(&(self.num_parameters as f64)) * self.num_residuals.simd_ln()
     }
+}
+
+/// Lane-wise mask of observations whose residual is well defined: `x[i]` and
+/// all `P` lags it conditions on must be present.
+///
+/// A missing stretch therefore restarts the recursion, so the first value after
+/// a gap does not inject a full-size artificial residual. A leading `NaN`
+/// prefix becomes exactly equivalent to fitting the valid suffix alone.
+#[inline]
+fn conditioned<T, const P: usize>(x: &[T], i: usize) -> T::SimdBool
+where
+    T: SimdRealField + Copy,
+    T::SimdBool: SimdValue<Element = bool>,
+{
+    let mut valid = x[i].simd_eq(x[i]);
+    for j in 0..P {
+        let lag = x[i - 1 - j];
+        valid = valid & lag.simd_eq(lag);
+    }
+    valid
 }
 
 #[allow(non_snake_case)]
@@ -43,6 +63,7 @@ where
     let mut S = T::zero();
 
     for i in P..x.len() {
+        let valid = conditioned::<T, P>(x, i);
         let mut err = T::zero();
 
         for j in 0..P {
@@ -52,7 +73,8 @@ where
             err += θ[k] * ε[i - 1 - k];
         }
 
-        err = x[i] - err;
+        // Invalid lanes have a zero residual and do not enter the SSE.
+        err = valid.if_else(|| x[i] - err, || T::zero());
         ε[i] = err;
         S += err * err;
     }
@@ -78,17 +100,21 @@ pub fn jacobian<T, const P: usize, const Q: usize>(
         let m = min(Q, t - P);
         let row = t * K;
 
+        // Rows for observations that fail the conditioning are zero, so they
+        // drop out of the normal equations just as they do in `residuals`.
+        let valid = *flag & conditioned::<T, P>(x, t);
+
         for c in 0..K {
             J[row + c] = flag.if_else(|| T::zero(), || J[row + c]);
         }
 
         // e'_t(phi_i) = -X_{t-i}
         for i in 0..P {
-            J[row + i] = flag.if_else(|| -x[t - 1 - i], || J[row + i]);
+            J[row + i] = valid.if_else(|| -x[t - 1 - i], || J[row + i]);
         }
         // e'_t(theta_i) = -e_{t-i}
         for i in 0..m {
-            J[row + P + i] = flag.if_else(|| -ε[t - 1 - i], || J[row + P + i]);
+            J[row + P + i] = valid.if_else(|| -ε[t - 1 - i], || J[row + P + i]);
         }
 
         // -\sum_{k=1}^{m_t} theta_k * r_{t-k}
@@ -97,7 +123,7 @@ pub fn jacobian<T, const P: usize, const Q: usize>(
             for k in 0..m {
                 s += θ[k] * J[(t - 1 - k) * K + c];
             }
-            J[row + c] -= flag.if_else(|| s, || T::zero());
+            J[row + c] -= valid.if_else(|| s, || T::zero());
         }
     }
 }
@@ -188,12 +214,30 @@ where
 
     let mut λ = T::from_subset(&lambda);
 
-    // remove mean
-    let n = T::from_subset(&(x.len() as f64));
-    let μ = x.iter().fold(T::zero(), |acc, &v| acc + v) / n;
+    // remove mean, ignoring missing (NaN) observations
+    let mut sum = T::zero();
+    let mut count = T::zero();
+    for &v in x.iter() {
+        let finite = v.simd_eq(v);
+        sum = finite.if_else(|| sum + v, || sum);
+        count = finite.if_else(|| count + T::from_subset(&1.0), || count);
+    }
+    let μ = count
+        .simd_eq(T::zero())
+        .if_else(|| T::zero(), || sum / count);
     let y: Box<[T]> = x.iter().map(|&v| v - μ).collect();
 
-    let sse_null = y[P..].iter().fold(T::zero(), |acc, &v| acc + v * v);
+    // The null model and the residual count use the same observations as the
+    // fit, so a lane with fewer valid points gets a proportionally smaller
+    // `num_residuals`.
+    let mut sse_null = T::zero();
+    let mut num_residuals = T::zero();
+    for i in P..y.len() {
+        let valid = conditioned::<T, P>(&y, i);
+        let v = valid.if_else(|| y[i], || T::zero());
+        sse_null += v * v;
+        num_residuals += valid.if_else(|| T::from_subset(&1.0), || T::zero());
+    }
 
     let mut ε = vec![T::zero(); y.len()].into_boxed_slice();
     let mut ε_prime = vec![T::zero(); y.len()].into_boxed_slice();
@@ -211,12 +255,13 @@ where
 
     let mut has_converged = T::SimdBool::splat(false);
     let mut compute_jacobian = T::SimdBool::splat(true);
-    let mut S_best = T::zero();
+    let mut S_best = residuals::<T, P, Q>(&y, φ, θ, &mut ε);
 
     for _ in 0..max_steps {
-        // errors
-        let S = residuals::<T, P, Q>(&y, φ, θ, &mut ε);
-        S_best = S;
+        // `ε` and `S_best` always hold the residuals at the current (φ, θ):
+        // from the evaluation above, or carried over from the trial step of the
+        // previous iteration, so they never need recomputing here.
+        let S = S_best;
 
         // jacobian
         if compute_jacobian.any() {
@@ -303,7 +348,7 @@ where
     let fit = Fit {
         sse: S_best,
         sse_null,
-        num_residuals: x.len() - P,
+        num_residuals,
         num_parameters: P + Q,
         converged: has_converged,
     };
@@ -313,6 +358,94 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nan_all_missing_converges() {
+        let x = [f64::NAN; 64];
+        let mut φ = [0.0f64; 1];
+        let mut θ = [0.0f64; 1];
+
+        let fit = arma(&x, &mut φ, &mut θ, 1e-3, 20).expect("success");
+        assert!(fit.converged.all());
+        assert_eq!(fit.sse, 0.0);
+    }
+
+    // With the conditioning rule a leading NaN prefix is exactly equivalent to
+    // fitting the valid suffix on its own.
+    #[test]
+    fn nan_leading_equals_trimmed() {
+        let lead = 20;
+        let n = 200;
+        let data: Vec<f64> = (0..n)
+            .map(|i| (i as f64 * 0.37).sin() * 3.0 + i as f64 * 0.001)
+            .collect();
+
+        let mut with_nan = data.clone();
+        for v in &mut with_nan[..lead] {
+            *v = f64::NAN;
+        }
+
+        let mut φ1 = [0.0f64; 1];
+        let mut θ1 = [0.0f64; 1];
+        let f1 = arma(&with_nan, &mut φ1, &mut θ1, 1e-3, 50).expect("success");
+
+        let mut φ2 = [0.0f64; 1];
+        let mut θ2 = [0.0f64; 1];
+        let f2 = arma(&data[lead..], &mut φ2, &mut θ2, 1e-3, 50).expect("success");
+
+        assert!((φ1[0] - φ2[0]).abs() < 1e-12, "{} vs {}", φ1[0], φ2[0]);
+        assert!((θ1[0] - θ2[0]).abs() < 1e-12, "{} vs {}", θ1[0], θ2[0]);
+        assert!((f1.sse - f2.sse).abs() < 1e-9);
+        assert!((f1.num_residuals - f2.num_residuals).abs() < 1e-12);
+    }
+
+    // Missing observations in the middle restart the recursion and do not
+    // poison the fit.
+    #[test]
+    fn nan_interior_converges() {
+        let mut x: Vec<f64> = (0..300).map(|i| (i as f64 * 0.21).sin()).collect();
+        for s in [50, 51, 130, 220] {
+            x[s] = f64::NAN;
+        }
+
+        let mut φ = [0.0f64; 1];
+        let mut θ = [0.0f64; 1];
+        let fit = arma(&x, &mut φ, &mut θ, 1e-3, 50).expect("success");
+        assert!(φ[0].is_finite() && θ[0].is_finite());
+        assert!(fit.sse.is_finite());
+        assert!(fit.num_residuals > 0.0);
+    }
+
+    // Lanes with different missing patterns must not affect each other.
+    #[test]
+    fn nan_simd_lane_independence() {
+        use simba::simd::f64x2;
+
+        let a: Vec<f64> = (0..300).map(|i| (i as f64 * 0.21).sin()).collect();
+        let mut b = a.clone();
+        for s in [0, 1, 2, 3, 100] {
+            b[s] = f64::NAN;
+        }
+        let ab: Vec<f64x2> = a.iter().zip(&b).map(|(&x, &y)| f64x2::new(x, y)).collect();
+
+        let mut φa = [0.0f64; 1];
+        let mut θa = [0.0f64; 1];
+        let fa = arma(&a, &mut φa, &mut θa, 1e-3, 50).unwrap();
+        let mut φb = [0.0f64; 1];
+        let mut θb = [0.0f64; 1];
+        let fb = arma(&b, &mut φb, &mut θb, 1e-3, 50).unwrap();
+
+        let mut φ = [f64x2::splat(0.0); 1];
+        let mut θ = [f64x2::splat(0.0); 1];
+        let fit = arma(&ab, &mut φ, &mut θ, 1e-3, 50).expect("success");
+
+        assert!((φ[0].extract(0) - φa[0]).abs() < 1e-10);
+        assert!((φ[0].extract(1) - φb[0]).abs() < 1e-10);
+        assert!((θ[0].extract(0) - θa[0]).abs() < 1e-10);
+        assert!((θ[0].extract(1) - θb[0]).abs() < 1e-10);
+        assert_eq!(fit.converged.extract(0), fa.converged);
+        assert_eq!(fit.converged.extract(1), fb.converged);
+    }
 
     #[test]
     fn test_all_zero() {

@@ -7,14 +7,14 @@ message Quote {
   uint64 sent_at = 1; // exchange timestamp
   uint64 received_at = 2; // receive timestamp
 
-  string pair = 3;
+  string asset = 3;
   string instrument = 4;
 
-  double bid = 5;
-  uint64 bid_qty = 6;
+  string bid = 5;
+  string bid_qty = 6;
 
-  double ask = 7;
-  uint64 ask_qty = 8;
+  string ask = 7;
+  string ask_qty = 8;
 }
 
 // Order change event from the exchange

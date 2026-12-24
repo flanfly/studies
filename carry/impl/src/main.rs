@@ -1,45 +1,24 @@
-use std::array::from_fn;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::hash::Hash;
-use std::io::Write;
-use std::path::Path;
-use std::pin::pin;
+use std::fs;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use futures::future::select_all;
-use log::{error, info, warn};
+use futures::future::join_all;
+use log::{debug, error, warn};
 
-use axum::Router;
-use axum::extract::State;
-use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
-use axum::routing::get;
-
-use async_stream::try_stream;
-use futures::stream;
-use futures::stream::{BoxStream, FuturesUnordered, SelectAll, Stream, StreamExt};
-use futures::try_join;
-
-use chrono::{Date, DateTime};
-
-use polars::chunked_array::collect;
-use serde::Serialize;
-use serde_json::json;
+use rust_decimal::Decimal;
 
 use anyhow::Result;
 
-use simba::simd::{SimdValue, f64x8};
+use simba::simd::{SimdBool, SimdComplexField, SimdPartialOrd, SimdValue, f64x8};
 
 use tokio::sync::{Semaphore, watch};
-use tokio::task::spawn_blocking;
-use tokio::time::{self, sleep};
+use tokio::task::JoinSet;
+use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio::{select, spawn};
 use tokio_util::sync::CancellationToken;
-
-use prost::Message;
 
 mod events;
 
@@ -53,32 +32,33 @@ mod orders;
 use orders::OurOrder;
 
 mod state;
-use state::{Asset, Direction, Instrument, Kind, Market, MarketMode, Pair, PairMode, Venue};
+use state::{Asset, Book, Instrument, Kind, Market, Pair, PairMode, Venue};
 
-#[derive(Default)]
-struct Context {
+mod config;
+use config::Configuration;
+
+pub struct Context {
     pub config: Configuration,
     pub client: reqwest::Client,
     pub cancel: CancellationToken,
+
+    pub arma_sem: Arc<Semaphore>,
+}
+
+impl Context {
+    fn new(config: Configuration) -> Self {
+        let con = std::thread::available_parallelism().map_or(2, |n| n.get())
+            * config.analysis.arma_concurrency;
+        Context {
+            config,
+            client: reqwest::Client::default(),
+            cancel: CancellationToken::default(),
+            arma_sem: Arc::new(Semaphore::new(con)),
+        }
+    }
 }
 
 pub type ContextRef = Arc<Context>;
-
-#[derive(Default)]
-pub struct Configuration {
-    mexc_access_key: String,
-    mexc_secret_key: String,
-
-    // kucoin
-    handshake_timeout: Duration, // = StdDuration::from_secs(10);
-    max_attempts: usize,         // = 3;
-
-    // how much to improve vs. the top of book. 0.0 is bid/ask, 1.0 is crossing the spread
-    spread_capture: f64,
-    // number of ticks our limit price can be away from the bid/ask before we improve it
-    price_tol: usize,
-}
-
 #[derive(Parser)]
 #[command(name = "app", version, about = "spot/futures carry backtester")]
 struct Cli {
@@ -127,24 +107,75 @@ fn load_env() {
 #[tokio::main]
 async fn main() -> Result<()> {
     load_env();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    // rustls has both `ring` (polars) and `aws-lc-rs` (reqwest) compiled in;
-    // pick one explicitly or the websocket TLS handshake panics.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let config = Configuration::load(None)?;
+    init_logger(&config.log)?;
 
     match Cli::parse().command {
-        Command::Live => live().await,
+        Command::Live => live(config).await,
+    }
+}
+
+/// Initializes `env_logger` from the `[log]` config section, keeping only
+/// records whose target matches the `modules` regex at or below `level`.
+fn init_logger(log: &config::Log) -> Result<()> {
+    let target = match log.output.to_str() {
+        Some("/dev/stdout") | Some("-") => env_logger::Target::Stdout,
+        Some("/dev/stderr") => env_logger::Target::Stderr,
+        _ => env_logger::Target::Pipe(Box::new(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log.output)?,
+        )),
+    };
+
+    let inner = env_logger::Builder::new()
+        .filter_level(log.level.to_level_filter())
+        .target(target)
+        .build();
+
+    let max = inner.filter();
+    log::set_boxed_logger(Box::new(ModuleLogger {
+        inner,
+        modules: regex::Regex::new(&log.modules)?,
+    }))?;
+    log::set_max_level(max);
+
+    Ok(())
+}
+
+/// Wraps `env_logger` to drop records whose target does not match a regex, so
+/// third-party crates (`hyper`, `reqwest`, `tungstenite`, ...) stay quiet.
+struct ModuleLogger {
+    inner: env_logger::Logger,
+    modules: regex::Regex,
+}
+
+impl log::Log for ModuleLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.modules.is_match(metadata.target()) && self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.modules.is_match(record.target()) {
+            self.inner.log(record);
+        }
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
     }
 }
 
 fn derive_universe(
     ctx: ContextRef,
-    kc_net: watch::Receiver<events::Network>,
-    mc_net: watch::Receiver<events::Network>,
-    kc_mkt: watch::Receiver<events::Market>,
-    mc_mkt: watch::Receiver<events::Market>,
-) -> watch::Receiver<HashSet<Pair>> {
-    let (mut tx, rx) = watch::channel(Default::default());
+    mut kc_net: watch::Receiver<events::Network>,
+    mut mc_net: watch::Receiver<events::Network>,
+    mut kc_mkt: watch::Receiver<events::Market>,
+    mut mc_mkt: watch::Receiver<events::Market>,
+) -> watch::Receiver<HashMap<Asset, Pair>> {
+    let (tx, rx) = watch::channel(Default::default());
 
     spawn(async move {
         loop {
@@ -161,15 +192,20 @@ fn derive_universe(
             let kc_mkt = kc_mkt.borrow();
             let mc_mkt = mc_mkt.borrow();
 
+            let mc: HashSet<Asset> = mc_mkt
+                .entries
+                .iter()
+                .map(|m| Asset::from(m.asset.as_str()))
+                .collect();
             let a: HashSet<Asset> = kc_mkt
                 .entries
                 .iter()
                 .map(|n| Asset::from(n.asset.as_str()))
                 .collect::<HashSet<Asset>>()
-                .intersection(mc_mkt.entries.iter().map(|m| Asset::from(m.asset.as_str())))
+                .intersection(&mc)
                 .copied()
                 .collect();
-            let mut u = HashSet::<Pair>::with_capacity(a.len());
+            let mut u = HashMap::<Asset, Pair>::with_capacity(a.len());
 
             for a in a.into_iter() {
                 let Some(kc_net) = kc_net.entries.iter().find(|n| n.asset == a.as_str()) else {
@@ -194,12 +230,13 @@ fn derive_universe(
                     continue;
                 };
 
-                u.insert(Pair {
+                let p = Pair {
                     asset: a,
                     mode: PairMode::Active,
                     spot: spot,
                     futures: fut,
-                });
+                };
+                u.insert(a, p);
             }
 
             tx.send_if_modified(|e| {
@@ -216,39 +253,693 @@ fn derive_universe(
     rx
 }
 
-async fn live() -> Result<()> {
-    let ctx: ContextRef = Context {
-        config: Configuration {
-            spread_capture: 0.5,
-            price_tol: 1,
-            ..Default::default()
-        },
-        ..Default::default()
+// asset -> (spot, futures)
+fn derive_book(
+    ctx: ContextRef,
+    mut kc_bbo: tokio::sync::mpsc::Receiver<events::Quote>,
+    mut mc_bbo: tokio::sync::mpsc::Receiver<events::Quote>,
+) -> watch::Receiver<HashMap<Asset, (Book, Book)>> {
+    let (tx, rx) = watch::channel(HashMap::<Asset, (Book, Book)>::default());
+
+    spawn(async move {
+        // asset -> (spot book, futures book), each filled as quotes arrive
+        let mut books = HashMap::<Asset, (Option<Book>, Option<Book>)>::default();
+
+        loop {
+            let quote = select! {
+                q = kc_bbo.recv() => q,
+                q = mc_bbo.recv() => q,
+                _ = ctx.cancel.cancelled() => return,
+            };
+
+            let Some(q) = quote else {
+                debug!("derive_book: quote channel closed");
+                return;
+            };
+
+            let a = Asset::from(q.asset.as_str());
+            let kind = Instrument::from(q.instrument.as_str()).kind();
+            let Ok(book) = Book::try_from(q) else {
+                warn!("derive_book: quote -> book conversion failed");
+                continue;
+            };
+
+            // ignore any top of book that is not fully populated
+            if !(book.bid > Decimal::ZERO
+                && book.ask > Decimal::ZERO
+                && book.bid_qty > Decimal::ZERO
+                && book.ask_qty > Decimal::ZERO)
+            {
+                continue;
+            }
+
+            let slot = books.entry(a).or_default();
+            match kind {
+                Kind::Spot => slot.0 = Some(book),
+                Kind::Future => slot.1 = Some(book),
+            }
+
+            // only publish once both legs have a valid top of book
+            tx.send_if_modified(|out| {
+                let Some((Some(spot), Some(fut))) = books.get(&a) else {
+                    return false;
+                };
+                out.insert(a, (spot.clone(), fut.clone()));
+                true
+            });
+        }
+    });
+
+    rx
+}
+
+/*
+// returns true if the channel is closed
+fn maintain_book(q: Option<events::Quote>, books: &mut HashMap<Asset, Book>) -> bool {
+    let Some(q) = q else {
+        debug!("quote channel closed");
+        return true;
+    };
+    let a = Asset::from(q.asset.as_str());
+    let Ok(b) = q.try_into() else {
+        warn!("derive_basis_signals: quote->book conv failed");
+        return false;
+    };
+
+    let book = books.entry(a).or_insert_with(|| Book {
+        bid: Decimal::ZERO,
+        bid_qty: Decimal::ZERO,
+        ask: Decimal::ZERO,
+        ask_qty: Decimal::ZERO,
+        last: Decimal::ZERO,
+        last_qty: Decimal::ZERO,
+    });
+    *book = b;
+
+    false
+}
+*/
+
+struct Group<E: Estimator> {
+    win: Box<[f64x8]>, // ring buffers, split at ptr % win_sz
+    estimator: E,
+}
+
+#[derive(Default)]
+struct ArmaEstimator {
+    phi: f64x8,
+    theta: f64x8,
+    converged: <f64x8 as SimdValue>::SimdBool,
+    samples: f64x8,
+    warm: <f64x8 as SimdValue>::SimdBool,
+    half_life_ms: f64x8,
+}
+
+#[derive(Clone)]
+struct ArmaSignal {
+    phi: f64,
+    theta: f64,
+    samples: usize,
+    converged: bool,
+    warm: bool,
+    half_life: Option<Duration>,
+}
+
+impl Estimator for ArmaEstimator {
+    type Signal = ArmaSignal;
+
+    fn signals(&self) -> Box<[ArmaSignal]> {
+        (0..8usize)
+            .map(|l| {
+                let hl = self.half_life_ms.extract(l);
+                ArmaSignal {
+                    phi: self.phi.extract(l),
+                    theta: self.theta.extract(l),
+                    samples: self.samples.extract(l) as usize,
+                    converged: self.converged.extract(l),
+                    warm: self.warm.extract(l),
+                    half_life: if hl.is_finite() && hl > 1.0 {
+                        Duration::from_millis(hl as u64).into()
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect()
     }
-    .into();
 
-    let exchange_update = Duration::from_hours(4);
-    let timescale = Duration::from_mins(10);
-    let holding = Duration::from_hours(3);
+    fn copy_lane(&mut self, dst_lane: usize, src_est: &Self, src_lane: usize) {
+        self.phi.replace(dst_lane, src_est.phi.extract(src_lane));
+        self.theta
+            .replace(dst_lane, src_est.theta.extract(src_lane));
+        self.converged
+            .replace(dst_lane, src_est.converged.extract(src_lane));
+        self.samples
+            .replace(dst_lane, src_est.samples.extract(src_lane));
+        self.warm.replace(dst_lane, src_est.warm.extract(src_lane));
+        self.half_life_ms
+            .replace(dst_lane, src_est.half_life_ms.extract(src_lane));
+    }
 
-    let poll = Duration::from_mins(5);
+    async fn update(pos: usize, sz: usize, mut g: Group<Self>, ctx: ContextRef) -> Group<Self> {
+        let permit = ctx
+            .arma_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore open");
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let cfg = &ctx.config.analysis;
+            let lambda = cfg.lambda;
+            let iterations = cfg.iterations;
+            let timescale = f64x8::splat(cfg.timescale.as_millis() as f64);
+            let min_samples =
+                f64x8::splat((cfg.arma_window.min.as_millis() / cfg.timescale.as_millis()) as f64);
+            let y = &g.win[pos + 1..pos + 1 + sz];
+            let e = &mut g.estimator;
+            let one = f64x8::splat(1.0);
+            let zero = f64x8::splat(0.0);
+            let inf = f64x8::splat(f64::INFINITY);
+            let ninf = f64x8::splat(f64::NEG_INFINITY);
+            let warm_start =
+                e.warm & e.phi.simd_abs().simd_lt(one) & e.theta.simd_abs().simd_lt(one);
+            let (mut p, mut t) = (
+                [warm_start.if_else(|| e.phi, || zero)],
+                [warm_start.if_else(|| e.theta, || zero)],
+            );
+
+            match fast_arma::arma::<f64x8, 1, 1>(y, &mut p, &mut t, lambda, iterations) {
+                Ok(fit) => {
+                    // `fast_arma` only accepts steps that lower the SSE, so a
+                    // non-converged fit is still better than the warm start;
+                    // keep its parameters whenever they are finite.
+                    let phi_finite = p[0].simd_gt(ninf) & p[0].simd_lt(inf);
+                    let theta_finite = t[0].simd_gt(ninf) & t[0].simd_lt(inf);
+
+                    e.phi = phi_finite.if_else(|| p[0], || e.phi);
+                    e.theta = theta_finite.if_else(|| t[0], || e.theta);
+                    e.converged = fit.converged;
+                    e.samples = fit.num_residuals;
+                    e.warm = fit.num_residuals.simd_ge(min_samples * f64x8::splat(0.99));
+                    e.half_life_ms = timescale * f64x8::splat(-f64::ln(2.0)) / e.phi.simd_ln();
+                }
+                Err(e) => error!("fit failed: {e}"),
+            }
+
+            g
+        })
+        .await
+        .expect("fit panicked")
+    }
+}
+
+struct MeanEstimator {
+    mean: f64x8,
+    count: f64x8,
+    warm: <f64x8 as SimdValue>::SimdBool,
+}
+
+impl Default for MeanEstimator {
+    fn default() -> Self {
+        MeanEstimator {
+            mean: f64x8::splat(f64::NAN),
+            count: f64x8::splat(0.0),
+            warm: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MeanSignal {
+    mean: f64,
+    count: usize,
+    warm: bool,
+}
+
+impl Estimator for MeanEstimator {
+    type Signal = MeanSignal;
+
+    fn signals(&self) -> Box<[MeanSignal]> {
+        (0..8usize)
+            .map(|l| MeanSignal {
+                mean: self.mean.extract(l),
+                count: self.count.extract(l) as usize,
+                warm: self.warm.extract(l),
+            })
+            .collect()
+    }
+
+    fn copy_lane(&mut self, dst_lane: usize, src_est: &Self, src_lane: usize) {
+        self.mean.replace(dst_lane, src_est.mean.extract(src_lane));
+        self.count
+            .replace(dst_lane, src_est.count.extract(src_lane));
+        self.warm.replace(dst_lane, src_est.warm.extract(src_lane));
+    }
+
+    async fn update(pos: usize, sz: usize, mut g: Group<Self>, ctx: ContextRef) -> Group<Self> {
+        let cfg = &ctx.config.analysis;
+        let min_samples =
+            f64x8::splat((cfg.mean_window.as_millis() / cfg.timescale.as_millis()) as f64);
+
+        let (mut s, mut n) = (f64x8::splat(0.0), f64x8::splat(0.0));
+        let y = &g.win[pos + 1..pos + 1 + sz];
+        for &v in y.iter() {
+            let is_finite = v.simd_eq(v);
+            s += is_finite.if_else(|| v, || f64x8::splat(0.0));
+            n += is_finite.if_else(|| f64x8::splat(1.0), || f64x8::splat(0.0));
+        }
+        g.estimator.mean = s / n;
+        g.estimator.count = n;
+        g.estimator.warm = n.simd_ge(min_samples * f64x8::splat(0.99));
+        g
+    }
+}
+
+trait Estimator: Default + Sized + Send + 'static {
+    type Signal: Clone + Send + Sync + 'static;
+
+    fn update(
+        pos: usize,
+        sz: usize,
+        g: Group<Self>,
+        ctx: ContextRef,
+    ) -> impl std::future::Future<Output = Group<Self>> + Send;
+    fn copy_lane(&mut self, dst_lane: usize, src_est: &Self, src_lane: usize);
+    fn signals(&self) -> Box<[Self::Signal]>;
+}
+
+#[derive(Default)]
+struct Inference<E: Default + Estimator> {
+    // asset -> (group index, lane)
+    index: HashMap<Asset, (usize, usize)>,
+    // groups.win.size()
+    win_sz: usize,
+    // incremented each Inference::advance()
+    ptr: usize,
+    groups: Vec<Group<E>>,
+}
+
+impl<E: Estimator + Default> Inference<E> {
+    /// Advances one tick and writes `col[group]` into both halves of every ring.
+    /// Expects col to follow the order defined by by_lane().
+    fn advance(&mut self, col: &[f64x8]) {
+        assert_eq!(col.len(), self.groups.len());
+
+        self.ptr = (self.ptr + 1) % self.win_sz;
+        for (g, &v) in self.groups.iter_mut().zip(col) {
+            g.win[self.ptr] = v;
+            g.win[self.ptr + self.win_sz] = v;
+        }
+    }
+
+    pub async fn fit(mut self, ctx: ContextRef) -> Self {
+        let fits = self
+            .groups
+            .drain(..)
+            .map(|g| E::update(self.ptr, self.win_sz, g, ctx.clone()));
+        self.groups = join_all(fits).await;
+        self
+    }
+
+    pub fn by_lane(&self) -> Vec<[Asset; 8]> {
+        let mut ret = vec![[Asset::default(); 8]; self.groups.len()];
+
+        for (a, (g, l)) in self.index.iter() {
+            ret[*g][*l] = *a;
+        }
+
+        ret
+    }
+
+    pub fn new(winsz: usize, assets: &[Asset], infer: impl Into<Option<Self>>) -> Self {
+        assert!(winsz > 0, "Inference window size must be >0");
+
+        let infer = infer.into().unwrap_or_default();
+
+        let num_groups = assets.len().div_ceil(8);
+        let mut index = HashMap::<Asset, (usize, usize)>::with_capacity(assets.len());
+        let mut groups = Vec::<Group<E>>::with_capacity(num_groups);
+
+        for (grp, ch) in assets.chunks(8).enumerate() {
+            let mut win = vec![f64x8::splat(f64::NAN); winsz * 2].into_boxed_slice();
+            let mut est = E::default();
+
+            for (l, &a) in ch.iter().enumerate() {
+                index.insert(a, (grp, l));
+
+                let Some((gg, ll)) = infer.index.get(&a) else {
+                    continue;
+                };
+
+                // copy over one lane
+                let srcgrp = &infer.groups[*gg];
+                let srci = infer.ptr + 1..=infer.ptr + infer.win_sz;
+                let dsti = 1..=winsz;
+
+                for (dst, src) in dsti.map(|d| d % winsz).rev().zip(srci.rev()) {
+                    win[dst].replace(l, srcgrp.win[src].extract(*ll));
+                    win[dst + winsz] = win[dst];
+                }
+                est.copy_lane(l, &srcgrp.estimator, *ll);
+            }
+
+            groups.push(Group {
+                win,
+                estimator: est,
+            });
+        }
+
+        Inference {
+            index,
+            win_sz: winsz,
+            ptr: 0,
+            groups,
+        }
+    }
+}
+
+/// Converts a fractional fee (e.g. `0.0006`) to basis points (`6.0`).
+fn fee_bps(fee: Decimal) -> f64 {
+    (fee * Decimal::from(10_000)).as_f64()
+}
+
+// factor out function from here and implement mean and arma sep. with diff window lengths and clocks
+
+fn derive_basis_signals<E: Estimator>(
+    ctx: ContextRef,
+    winsz: usize,
+    refit: Duration,
+    mut samples: watch::Receiver<HashMap<Asset, Basis>>,
+) -> watch::Receiver<HashMap<Asset, E::Signal>> {
+    let (tx, rx) = watch::channel(Default::default());
+
+    spawn(async move {
+        let assets = samples
+            .borrow_and_update()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut infer: Option<Inference<E>> =
+            Inference::<E>::new(winsz, assets.as_slice(), None).into();
+        let mut last: Option<Instant> = Default::default();
+        let mut js = JoinSet::default();
+
+        loop {
+            select! {
+                _ = ctx.cancel.cancelled() => break,
+
+                res = samples.changed(), if infer.is_some() => {
+                    if res.is_err() { break; }
+
+                    let samples = samples.borrow_and_update();
+                    let mut inf = infer.take().unwrap();
+
+                    let have = inf.index.keys().collect::<HashSet<_>>();
+                    let want = samples.keys().collect::<HashSet<_>>();
+
+                    if have != want {
+                        inf = Inference::new(winsz, want.into_iter().copied().collect::<Vec<_>>().as_slice(), inf);
+                    }
+
+                    let by_lane = inf.by_lane();
+
+                    let mut yv = vec![f64x8::splat(f64::NAN); by_lane.len()];
+                    let mut ts = None;
+
+                    for (i, lanes) in by_lane.iter().enumerate() {
+                        for (l, &a) in lanes.iter().enumerate() {
+                            if a == Asset::default() {
+                                continue;
+                            }
+
+                            if let Some(b) = samples.get(&a) {
+                                yv[i].replace(l, b.basis);
+                                ts = ts.unwrap_or(b.observed_at).max(b.observed_at).into();
+                            }
+                        }
+                    }
+
+                    inf.advance(&yv);
+
+                    if last.is_none() || (ts.is_some() && ts.unwrap().duration_since(last.unwrap()) >= refit) {
+                        js.spawn(inf.fit(ctx.clone()));
+                        last = ts;
+                    } else {
+                        infer = Some(inf);
+                    }
+                },
+
+                Some(r) = js.join_next() => {
+                    let Ok(inf) = r else {
+                        error!("infer panicked");
+
+                        let assets = samples.borrow().keys().copied().collect::<Vec<_>>();
+                        infer = Inference::<E>::new(winsz, assets.as_slice(), None).into();
+                        continue;
+                    };
+
+                    let by_lane = inf.by_lane();
+
+                    // publish one signal per asset from the latest fit
+                    let mut out = HashMap::with_capacity(by_lane.len() * 8);
+                    let signals = inf.groups.iter().map(|i| i.estimator.signals()).collect::<Vec<_>>();
+                    for (a, (grp, l)) in inf.index.iter() {
+                        if *a == Asset::default() {
+                            continue;
+                        }
+                        out.insert(*a, signals[*grp][*l].clone());
+                    }
+                    tx.send_replace(out);
+                    infer = Some(inf);
+                }
+            }
+        }
+
+        js.abort_all();
+        js.join_all().await;
+    });
+
+    rx
+}
+
+fn derive_positions(
+    ctx: ContextRef,
+    mut arma: watch::Receiver<HashMap<Asset, ArmaSignal>>,
+    mut mean: watch::Receiver<HashMap<Asset, MeanSignal>>,
+    mut samples: watch::Receiver<HashMap<Asset, Basis>>,
+) -> watch::Receiver<Vec<Asset>> {
+    let (tx, rx) = watch::channel(Default::default());
+
+    spawn(async move {
+        let cfg = &ctx.config.selection;
+
+        loop {
+            select! {
+                res = arma.changed() => if res.is_err() { return },
+                res = mean.changed() => if res.is_err() { return },
+                _ = ctx.cancel.cancelled() => return,
+            }
+
+            let arma = arma.borrow_and_update();
+            let mean = mean.borrow_and_update();
+            let samples = samples.borrow_and_update();
+
+            let mut want = Vec::<(Asset, f64)>::default();
+
+            for (a, basis) in samples.iter() {
+                if basis.basis.abs() > cfg.max_absolute_basis_bps {
+                    continue;
+                }
+                if basis.spot_spread > cfg.max_spread_bps || basis.fut_spread > cfg.max_spread_bps {
+                    continue;
+                }
+
+                let Some(arma) = arma.get(a) else {
+                    continue;
+                };
+                if !arma.warm || !arma.converged {
+                    continue;
+                }
+                if arma.phi + arma.theta < cfg.min_carryover {
+                    continue;
+                }
+                if !(0.0 < arma.phi && arma.phi < 1.0) {
+                    continue;
+                }
+
+                let Some(half_life) = arma.half_life else {
+                    continue;
+                };
+                if half_life < cfg.half_life.min
+                    || half_life > ctx.config.effective_max_half_life(arma.samples)
+                {
+                    continue;
+                }
+
+                let Some(mean) = mean.get(a) else {
+                    continue;
+                };
+                if !mean.warm {
+                    continue;
+                }
+
+                let dev = (basis.basis - mean.mean) - 2.0 * basis.cost;
+                if !(dev > 0.0) {
+                    continue;
+                }
+
+                want.push((*a, dev));
+            }
+
+            want.sort_by_cached_key(|(_, d)| d.round() as i64);
+            let want = want.into_iter().map(|(a, _)| a).collect::<Vec<_>>();
+
+            tx.send_if_modified(|have| {
+                if *have != want {
+                    *have = want;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    });
+
+    rx
+}
+
+struct Basis {
+    observed_at: Instant,
+    basis: f64,
+    cost: f64,
+    spot_spread: f64,
+    fut_spread: f64,
+}
+
+fn derive_basis_samples(
+    ctx: ContextRef,
+    mut timescale: Interval,
+    mut univ: watch::Receiver<HashMap<Asset, Pair>>,
+    mut bbo: watch::Receiver<HashMap<Asset, (Book, Book)>>,
+) -> watch::Receiver<HashMap<Asset, Basis>> {
+    let (tx, rx) = watch::channel(HashMap::<Asset, Basis>::default());
+
+    timescale.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    spawn(async move {
+        let bps = Decimal::from(10_000);
+        let spread_capture = ctx.config.execution.spread_capture;
+
+        loop {
+            select! {
+                Err(_) = univ.changed() => return,
+                Err(_) = bbo.changed() => return,
+                _ = ctx.cancel.cancelled() => return,
+
+                ts = timescale.tick() => {
+                    let bbo = bbo.borrow();
+                    let univ = univ.borrow();
+
+                    tx.send_modify(|m| {
+                        for (a, pair) in univ.iter() {
+                            let Some((spot, fut)) = bbo.get(a) else {
+                                continue;
+                            };
+
+                            let spot_mid = (spot.bid + spot.ask) / Decimal::from(2);
+                            let fut_mid = (fut.bid + fut.ask) / Decimal::from(2);
+
+                            let spot_spread =
+                                ((spot.ask - spot.bid) / spot_mid * bps).as_f64();
+                            let fut_spread =
+                                ((fut.ask - fut.bid) / fut_mid * bps).as_f64();
+                            let basis =
+                                ((fut_mid - spot_mid) / spot_mid * bps).as_f64();
+
+
+                            // the maker leg prices at mid + spread * (capture - 0.5),
+                            // so its cost is spread / 2 * (1 - 2 * capture)
+                            let cost = if spot_spread > fut_spread {
+                                fut_spread / 2.0 + fee_bps(pair.futures.taker_fee)
+                                    - spot_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                                    + fee_bps(pair.spot.maker_fee)
+                            } else {
+                                spot_spread / 2.0 + fee_bps(pair.spot.taker_fee)
+                                    - fut_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                                    + fee_bps(pair.futures.maker_fee)
+                            };
+
+                            let b = Basis{
+                                observed_at: ts,
+                                basis,
+                                cost,
+                                spot_spread,
+                                fut_spread,
+                            };
+
+                            m.insert(*a, b);
+                        }
+
+                        m.retain(|k,_| univ.contains_key(k));
+                    });
+                },
+            }
+        }
+    });
+
+    rx
+}
+
+async fn live(config: Configuration) -> Result<()> {
+    let ctx: ContextRef = Context::new(config).into();
 
     // trading universe
-    let kc_net = subscribe_kucoin_network(ctx.clone(), time::interval(poll));
-    let mc_net = subscribe_mexc_network(ctx.clone(), time::interval(poll));
+    let kc = &ctx.config.kucoin;
+    let mc = &ctx.config.mexc;
 
-    let kc_mkt = subscribe_kucoin_market(ctx.clone(), time::interval(poll));
-    let mc_mkt = subscribe_mexc_market(ctx.clone(), time::interval(poll));
+    let kc_net = subscribe_kucoin_network(ctx.clone(), time::interval(kc.networks_poll_interval));
+    let mc_net = subscribe_mexc_network(ctx.clone(), time::interval(mc.networks_poll_interval));
 
-    let univ = derive_universe(ctx.clone(), kc_net, mc_net, kc_mkt.clone(), mc_mkt);
+    let kc_mkt = subscribe_kucoin_market(ctx.clone(), time::interval(kc.markets_poll_interval));
+    let mc_mkt = subscribe_mexc_market(ctx.clone(), time::interval(mc.markets_poll_interval));
+
+    let univ = derive_universe(ctx.clone(), kc_net, mc_net, kc_mkt.clone(), mc_mkt.clone());
 
     // market updates
-    let kc_bbo = subscribe_kucoin_bbo(ctx.clone(), kc_mkt, univ);
+    let kc_bbo = subscribe_kucoin_bbo(ctx.clone(), kc_mkt, univ.clone());
+    let mc_bbo = subscribe_mexc_bbo(ctx.clone(), mc_mkt, univ.clone());
+
+    let bbo = derive_book(ctx.clone(), kc_bbo, mc_bbo);
+
+    // signal derivation
+    let cfg = &ctx.config.analysis;
+
+    let samples = derive_basis_samples(
+        ctx.clone(),
+        time::interval(cfg.timescale),
+        univ.clone(),
+        bbo.clone(),
+    );
+
+    let dev = derive_basis_signals::<ArmaEstimator>(
+        ctx.clone(),
+        (cfg.arma_window.max.as_secs() / cfg.timescale.as_secs()) as usize,
+        cfg.arma_window.refit,
+        samples.clone(),
+    );
+    let avg = derive_basis_signals::<MeanEstimator>(
+        ctx.clone(),
+        (cfg.mean_window.as_secs() / cfg.timescale.as_secs()) as usize,
+        cfg.timescale,
+        samples.clone(),
+    );
+
+    // kucoin, mexc
+    let targets = derive_positions(ctx.clone(), dev, avg, samples);
+
     /*
-    let mc_bbo: mpsc::Receiver<events::Quote> = subscribe_mexc_bbo(univ, cancel);
-
-    let bbo: watch::Receiver<HashMap<Pair, Book>> = derive_book(kc_bbo, mc_bbo, cancel);
-
     let kc_exec: mpsc::Receiver<Event> = subscribe_kucoin_execution(tickers, cancel);
     let mc_exec: mpsc::Receiver<Event> = subscribe_mexc_execution(tickers, cancel);
 
@@ -256,14 +947,9 @@ async fn live() -> Result<()> {
     // kucoin, mexc
     let orders: watch::Receiver<HashMap<Pair, (Vec<Order>, Vec<Order>)>> =
         derive_orders(kc_exec, mc_exec, order_clock);
+    */
 
-    let slow_clock: watch::Receiver<DateTime<Utc>> = clock(timescale);
-    let basis: watch::Receiver<HashMap<Pair, [f64; WINDOW]>> =
-        derive_basis_signals(slow_clock, univ, kc_bbo, mc_bbo);
-
-    // kucoin, mexc
-    let target: watch::Receiver<HashMap<Pair, (Decimal, Decimal)>> =
-        derive_positions(slow_clock, univ, basis);
+    /*
 
     let (kucoin, mexc): (mpsc::Receiver<Command>, mpsc::Receiver<Command>) =
         derive_commands(target, orders);
@@ -320,6 +1006,12 @@ async fn live() -> Result<()> {
     }
 
     j.abort();*/
+
+    // Keep the runtime alive so the subscription tasks keep running until
+    // interrupted. Downstream stages finalize when `cancel` fires.
+    tokio::signal::ctrl_c().await?;
+    ctx.cancel.cancel();
+
     Ok(())
 }
 
