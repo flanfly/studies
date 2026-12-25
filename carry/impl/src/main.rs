@@ -1,21 +1,30 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use chrono::Utc;
 use clap::{Parser, Subcommand};
+
+use futures::StreamExt;
 use futures::future::join_all;
+use futures::stream::{self, BoxStream};
+
 use log::{debug, error, warn};
 
 use rust_decimal::Decimal;
 
 use anyhow::Result;
 
+use prost::Message;
+
 use simba::simd::{SimdBool, SimdComplexField, SimdPartialOrd, SimdValue, f64x8};
 
-use tokio::sync::{Semaphore, watch};
-use tokio::task::JoinSet;
+use tokio::fs;
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio::{select, spawn};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +79,9 @@ struct Cli {
 enum Command {
     /// Trade live
     Live,
+    /// Record events for backtesting
+    #[command(alias = "rec")]
+    Record,
 }
 
 // Load the nearest `.env` walking up from the cwd (the repo root one).
@@ -113,6 +125,7 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Live => live(config).await,
+        Command::Record => record(config).await,
     }
 }
 
@@ -123,7 +136,7 @@ fn init_logger(log: &config::Log) -> Result<()> {
         Some("/dev/stdout") | Some("-") => env_logger::Target::Stdout,
         Some("/dev/stderr") => env_logger::Target::Stderr,
         _ => env_logger::Target::Pipe(Box::new(
-            fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log.output)?,
@@ -810,6 +823,119 @@ fn derive_positions(
     rx
 }
 
+fn sink_events(
+    ctx: ContextRef,
+    nets: Vec<watch::Receiver<events::Network>>,
+    mkts: Vec<watch::Receiver<events::Market>>,
+    bbo: Vec<mpsc::Receiver<events::Quote>>,
+) -> JoinHandle<Result<()>> {
+    fn from_watch<T>(rx: watch::Receiver<T>) -> BoxStream<'static, events::Event>
+    where
+        T: Clone + Into<events::Event> + Send + Sync + 'static,
+    {
+        stream::unfold(rx, |mut rx| async move {
+            rx.changed().await.ok()?;
+            let v = rx.borrow_and_update().clone();
+            Some((v.into(), rx))
+        })
+        .boxed()
+    }
+
+    fn from_mpsc<T>(rx: mpsc::Receiver<T>) -> BoxStream<'static, events::Event>
+    where
+        T: Into<events::Event> + Send + 'static,
+    {
+        stream::unfold(rx, |mut rx| async move {
+            let v = rx.recv().await?;
+            Some((v.into(), rx))
+        })
+        .boxed()
+    }
+
+    let mut strms = stream::select_all(
+        nets.into_iter()
+            .map(from_watch)
+            .chain(mkts.into_iter().map(from_watch))
+            .chain(bbo.into_iter().map(from_mpsc)),
+    );
+
+    spawn(async move {
+        let cfg = &ctx.config.record;
+        fs::create_dir_all(&cfg.directory).await?;
+
+        let mut flush = time::interval(cfg.flush_interval);
+        flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut buf = Vec::with_capacity(1024 * 64);
+
+        'outer: loop {
+            let (fnam, mut fd) = new_file(&cfg.directory).await?;
+            let mut written = 0usize;
+
+            debug!("writing to {}", fnam.display());
+
+            loop {
+                select! {
+                    _ = ctx.cancel.cancelled() => {
+                        fd.flush().await?;
+                        break 'outer;
+                    },
+
+                    _ = flush.tick() => fd.flush().await?,
+
+                    ev = strms.next() => {
+                        let Some(ev) = ev else {
+                            break;
+                        };
+
+                        buf.clear();
+                        ev.encode_length_delimited(&mut buf)?;
+                        fd.write_all(&buf).await?;
+                        written += buf.len();
+
+                        if written >= cfg.max_size {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            fd.flush().await?;
+        }
+
+        Ok(())
+    })
+}
+
+async fn new_file(directory: &Path) -> Result<(PathBuf, BufWriter<fs::File>)> {
+    let ts = Utc::now();
+
+    for seq in 0.. {
+        let name = directory.join(format!(
+            "events-{}{}.events.pb",
+            ts.format("%Y-%m-%dT%H-%M-%S"),
+            if seq > 0 {
+                format!("-{seq}")
+            } else {
+                String::default()
+            }
+        ));
+
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&name)
+            .await
+        {
+            Ok(f) => return Ok((name, BufWriter::with_capacity(1024 * 60, f))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    unreachable!()
+}
+
 struct Basis {
     observed_at: Instant,
     basis: f64,
@@ -890,6 +1016,50 @@ fn derive_basis_samples(
     });
 
     rx
+}
+
+async fn record(config: Configuration) -> Result<()> {
+    let ctx: ContextRef = Context::new(config).into();
+
+    // trading universe
+    let kc = &ctx.config.kucoin;
+    let mc = &ctx.config.mexc;
+
+    let kc_net = subscribe_kucoin_network(ctx.clone(), time::interval(kc.networks_poll_interval));
+    let mc_net = subscribe_mexc_network(ctx.clone(), time::interval(mc.networks_poll_interval));
+
+    let kc_mkt = subscribe_kucoin_market(ctx.clone(), time::interval(kc.markets_poll_interval));
+    let mc_mkt = subscribe_mexc_market(ctx.clone(), time::interval(mc.markets_poll_interval));
+
+    let univ = derive_universe(
+        ctx.clone(),
+        kc_net.clone(),
+        mc_net.clone(),
+        kc_mkt.clone(),
+        mc_mkt.clone(),
+    );
+
+    // market updates
+    let kc_bbo = subscribe_kucoin_bbo(ctx.clone(), kc_mkt.clone(), univ.clone());
+    let mc_bbo = subscribe_mexc_bbo(ctx.clone(), mc_mkt.clone(), univ.clone());
+
+    let sink = sink_events(
+        ctx.clone(),
+        vec![kc_net, mc_net],
+        vec![kc_mkt, mc_mkt],
+        vec![kc_bbo, mc_bbo],
+    );
+
+    // Keep the runtime alive so the subscription tasks keep running until
+    // interrupted. Downstream stages finalize when `cancel` fires.
+    tokio::signal::ctrl_c().await?;
+    ctx.cancel.cancel();
+
+    // Drain the sink so the last write and flush complete before the runtime
+    // shuts down.
+    sink.await??;
+
+    Ok(())
 }
 
 async fn live(config: Configuration) -> Result<()> {

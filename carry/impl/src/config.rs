@@ -26,6 +26,8 @@ pub struct Configuration {
     pub analysis: Analysis,
     #[serde(default)]
     pub selection: Selection,
+    #[serde(default)]
+    pub record: Record,
     /// Venue-specific symbol quirks, parsed from `"<venue>_<base>"` keys into
     /// `(venue, base)` lookups. See [`parse_overrides`].
     #[serde(default, deserialize_with = "parse_overrides")]
@@ -103,6 +105,30 @@ impl Default for Log {
             output: default_log_output(),
             modules: default_log_modules(),
             exchange_log_directory: PathBuf::new(),
+        }
+    }
+}
+
+/// Event recording for backtests.
+#[derive(Debug, Deserialize)]
+pub struct Record {
+    /// Directory the event files are written to.
+    #[serde(default = "default_record_directory")]
+    pub directory: PathBuf,
+    /// How often buffered events are flushed to disk, e.g. `"1s"`.
+    #[serde(default = "default_flush_interval", deserialize_with = "human_duration")]
+    pub flush_interval: Duration,
+    /// Size at which a new file is started, e.g. `"1gb"`.
+    #[serde(default = "default_max_size", deserialize_with = "human_size")]
+    pub max_size: usize,
+}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            directory: default_record_directory(),
+            flush_interval: default_flush_interval(),
+            max_size: default_max_size(),
         }
     }
 }
@@ -387,6 +413,29 @@ where
 {
     let text = String::deserialize(deserializer)?;
     humantime::parse_duration(&text).map_err(serde::de::Error::custom)
+}
+
+fn default_record_directory() -> PathBuf {
+    PathBuf::from("events")
+}
+
+fn default_flush_interval() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn default_max_size() -> usize {
+    1_000_000_000
+}
+
+/// Deserializes a human-readable size such as `"512kb"`, `"1gb"` or `"1gib"`
+/// via [`human_size`], returning the byte count. `k`/`m`/`g` are powers of 1000,
+/// `ki`/`mi`/`gi` powers of 1024; the trailing `b` is optional.
+fn human_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let size = human_size::SpecificSize::<human_size::Any>::deserialize(deserializer)?;
+    Ok(size.to_bytes() as usize)
 }
 
 /// Parses the `[overrides]` table into `(venue, base) -> asset` lookups.

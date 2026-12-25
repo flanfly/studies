@@ -10,14 +10,38 @@ use crate::adapters::mexc::PushDataV3ApiWrapper;
 use crate::adapters::mexc::mexcpb::push_data_v3_api_wrapper::Body;
 use crate::{Instrument, Pair, mkid};
 
+fn mkts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before 1970")
+        .as_millis() as u64
+}
+
+impl Into<Event> for Market {
+    fn into(self) -> Event {
+        Event {
+            id: mkid(),
+            timestamp: mkts(),
+            inner: Some(event::Inner::Market(self)),
+        }
+    }
+}
+
+impl Into<Event> for Network {
+    fn into(self) -> Event {
+        Event {
+            id: mkid(),
+            timestamp: mkts(),
+            inner: Some(event::Inner::Network(self)),
+        }
+    }
+}
+
 impl Into<Event> for Quote {
     fn into(self) -> Event {
         Event {
             id: mkid(),
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock before 1970")
-                .as_millis() as u64,
+            timestamp: mkts(),
             inner: Some(event::Inner::Quote(self)),
         }
     }
@@ -64,10 +88,26 @@ impl Quote {
             ask_qty: Decimal::ZERO.to_string(),
         };
         if let Some(Body::PublicAggreBookTicker(b)) = ev.body {
-            q.bid = b.bid_price.parse::<Decimal>().unwrap_or_default().to_string();
-            q.bid_qty = b.bid_quantity.parse::<Decimal>().unwrap_or_default().to_string();
-            q.ask = b.ask_price.parse::<Decimal>().unwrap_or_default().to_string();
-            q.ask_qty = b.ask_quantity.parse::<Decimal>().unwrap_or_default().to_string();
+            q.bid = b
+                .bid_price
+                .parse::<Decimal>()
+                .unwrap_or_default()
+                .to_string();
+            q.bid_qty = b
+                .bid_quantity
+                .parse::<Decimal>()
+                .unwrap_or_default()
+                .to_string();
+            q.ask = b
+                .ask_price
+                .parse::<Decimal>()
+                .unwrap_or_default()
+                .to_string();
+            q.ask_qty = b
+                .ask_quantity
+                .parse::<Decimal>()
+                .unwrap_or_default()
+                .to_string();
         }
         q.into()
     }
