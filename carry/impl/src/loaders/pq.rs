@@ -20,27 +20,32 @@ use rust_decimal::prelude::FromPrimitive;
 use tokio::spawn;
 use tokio::sync::mpsc;
 
-use crate::state::{Asset, Book};
+use crate::state::{Asset, Book, Fee};
 use crate::{Basis, Context, ContextRef, Sample};
 
 /// Replays the trailing `horizon` (`None`: everything) of recorded BBO parquet files
 /// (every `<dir>/*.parquet` with BBO columns) as basis samples on the `timescale` grid, with
 /// backpressure. Mirrors the live sampler: the sample at boundary `t` holds
-/// the latest quote per leg received at or before `t`, stamped `t`. Fees are
-/// unknown, so the cost of every sample is 0.
+/// the latest quote per leg received at or before `t`, stamped `t`. The
+/// recordings have no fees: `spot_fee`/`fut_fee` apply to every asset, `None`
+/// means no fees.
 pub fn load_parquet_samples(
     ctx: ContextRef,
     dir: impl Into<PathBuf>,
     timescale: Duration,
     horizon: impl Into<Option<Duration>>,
+    spot_fee: impl Into<Option<Fee>>,
+    fut_fee: impl Into<Option<Fee>>,
 ) -> mpsc::Receiver<Arc<Sample<Basis>>> {
     let (tx, rx) = mpsc::channel(1);
     let dir = dir.into();
     let horizon = horizon.into();
+    let spot_fee = spot_fee.into().unwrap_or_default();
+    let fut_fee = fut_fee.into().unwrap_or_default();
 
     spawn(async move {
         let res = tokio::task::spawn_blocking(move || {
-            replay_parquet(&ctx, &dir, timescale, horizon, &tx)
+            replay_parquet(&ctx, &dir, timescale, horizon, spot_fee, fut_fee, &tx)
         })
         .await;
 
@@ -106,9 +111,12 @@ fn replay_parquet(
     dir: &Path,
     timescale: Duration,
     horizon: Option<Duration>,
+    spot_fee: Fee,
+    fut_fee: Fee,
     tx: &mpsc::Sender<Arc<Sample<Basis>>>,
 ) -> Result<usize> {
     let ts = timescale.as_millis() as i64;
+    let spread_capture = ctx.config.execution.spread_capture;
 
     // (path, row group ranges), ordered by first receive time
     let mut files = Vec::new();
@@ -212,7 +220,8 @@ fn replay_parquet(
                 let t = next.get_or_insert((rx + ts - 1).div_euclid(ts) * ts);
                 while rx > *t {
                     if *t > cutoff {
-                        if let Some(s) = parquet_sample(*t, &books) {
+                        if let Some(s) = parquet_sample(*t, &books, spot_fee, fut_fee, spread_capture)
+                        {
                             if tx.blocking_send(Arc::new(s)).is_err() {
                                 return Ok(sent);
                             }
@@ -254,6 +263,9 @@ fn replay_parquet(
 fn parquet_sample(
     t: i64,
     books: &HashMap<Asset, [Option<ParquetLeg>; 2]>,
+    spot_fee: Fee,
+    fut_fee: Fee,
+    spread_capture: f64,
 ) -> Option<Sample<Basis>> {
     let posted_at = DateTime::from_timestamp_millis(t)?;
     let basis = books
@@ -261,7 +273,7 @@ fn parquet_sample(
         .filter_map(|(a, [spot, fut])| {
             let spot = spot.as_ref()?.book()?;
             let fut = fut.as_ref()?.book()?;
-            Some((*a, Basis::new(&spot, &fut, None, 0.0)?))
+            Some((*a, Basis::new(&spot, &fut, spot_fee, fut_fee, spread_capture)?))
         })
         .collect::<HashMap<_, _>>();
 

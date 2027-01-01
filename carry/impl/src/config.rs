@@ -8,9 +8,10 @@ use figment::{
     Figment,
     providers::{Env, Format, Toml},
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 
-use crate::state::{Asset, Venue};
+use crate::state::{Asset, Fee, Venue};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct Configuration {
@@ -28,6 +29,10 @@ pub struct Configuration {
     pub selection: Selection,
     #[serde(default)]
     pub record: Record,
+    #[serde(default)]
+    pub test: Test,
+    #[serde(default)]
+    pub risk: Risk,
     /// Venue-specific symbol quirks, parsed from `"<venue>_<base>"` keys into
     /// `(venue, base)` lookups. See [`parse_overrides`].
     #[serde(default, deserialize_with = "parse_overrides")]
@@ -105,6 +110,61 @@ impl Default for Log {
             output: default_log_output(),
             modules: default_log_modules(),
             exchange_log_directory: PathBuf::new(),
+        }
+    }
+}
+
+/// Fees (bps) assumed for every asset in a backtest.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Test {
+    pub spot_maker_bps: Decimal,
+    pub spot_taker_bps: Decimal,
+    pub future_maker_bps: Decimal,
+    pub future_taker_bps: Decimal,
+}
+
+impl Test {
+    pub fn spot_fee(&self) -> Fee {
+        Fee {
+            maker: self.spot_maker_bps / Decimal::from(10_000),
+            taker: self.spot_taker_bps / Decimal::from(10_000),
+            ..Default::default()
+        }
+    }
+
+    pub fn future_fee(&self) -> Fee {
+        Fee {
+            maker: self.future_maker_bps / Decimal::from(10_000),
+            taker: self.future_taker_bps / Decimal::from(10_000),
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for Test {
+    fn default() -> Self {
+        Self {
+            spot_maker_bps: Decimal::ZERO,
+            spot_taker_bps: Decimal::ZERO,
+            future_maker_bps: Decimal::from(2),
+            future_taker_bps: Decimal::from(6),
+        }
+    }
+}
+
+/// Portfolio limits.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Risk {
+    /// Most pairs held at the same time.
+    pub max_open_positions: usize,
+}
+
+impl Default for Risk {
+    fn default() -> Self {
+        Self {
+            max_open_positions: 10,
         }
     }
 }

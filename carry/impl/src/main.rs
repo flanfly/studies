@@ -15,7 +15,7 @@ use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::{self, BoxStream};
 
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 
 use rust_decimal::Decimal;
 
@@ -45,7 +45,7 @@ mod orders;
 use orders::OurOrder;
 
 mod state;
-use state::{Asset, Book, Instrument, Kind, Market, Pair, PairMode, Venue};
+use state::{Asset, Book, Fee, Instrument, Kind, Market, Pair, PairMode, Venue};
 
 mod config;
 
@@ -685,6 +685,7 @@ fn derive_windowed<E: Estimator>(
         let mut js = JoinSet::default();
         let mut last_bucket = -1i64;
         let mut last_sample = None;
+        let mut fit_at = DateTime::<Utc>::default();
 
         loop {
             select! {
@@ -705,7 +706,10 @@ fn derive_windowed<E: Estimator>(
                     };
 
                     let sample = samples.posted_at.timestamp() / scale;
-                    if last_sample.is_some_and(|l| sample <= l) { continue; }
+                    if last_sample.is_some_and(|l| sample <= l) {
+                        infer = inf.into();
+                        continue;
+                    }
 
                     inf.skip(last_sample.map_or(0, |l| sample - l - 1) as u64);
                     last_sample = sample.into();
@@ -741,6 +745,7 @@ fn derive_windowed<E: Estimator>(
                     let bucket = samples.posted_at.timestamp() / refit.as_secs() as i64;
                     if bucket > last_bucket {
                         let posted_at = samples.posted_at;
+                        fit_at = posted_at;
                         let ctx = ctx.clone();
                         js.spawn(async move { (posted_at, inf.fit(ctx).await) });
                         last_bucket=bucket;
@@ -754,6 +759,11 @@ fn derive_windowed<E: Estimator>(
                         error!("infer panicked");
 
                         infer = Inference::<E>::new(winsz, &[], None).into();
+
+                        // derive_candidates waits for this signal, tell it there is none
+                        let none = Sample { posted_at: fit_at, sample: HashMap::new() };
+                        tx.set_overflow(!ctx.is_sync.load(Ordering::Relaxed));
+                        let _ = tx.broadcast(Arc::new(none)).await;
                         continue;
                     };
 
@@ -795,6 +805,9 @@ struct Candidate {
     score: f64,
 }
 
+/// Scores every basis sample exactly once, after the signals have caught up
+/// with it: the mean is refit on every sample, the ARMA on the first sample of
+/// each refit interval.
 fn derive_candidates(
     ctx: ContextRef,
     mut arma: async_broadcast::Receiver<Arc<Sample<ArmaSignal>>>,
@@ -805,66 +818,75 @@ fn derive_candidates(
 
     spawn(async move {
         let cfg = &ctx.config.selection;
+        let refit = ctx.config.analysis.arma_window.refit.as_secs() as i64;
+        let bucket = |at: DateTime<Utc>| at.timestamp() / refit;
 
-        let mut last_arma = None;
-        let mut last_mean = None;
-        let mut last_samples = None;
+        let mut last_arma: Option<Arc<Sample<ArmaSignal>>> = None;
+        let mut last_mean: Option<Arc<Sample<MeanSignal>>> = None;
+        // the basis sample waiting for its signals
+        let mut pending: Option<Arc<Sample<Basis>>> = None;
 
-        // stop once all inputs are closed (end of a replay)
         let mut open = [true; 3];
 
         loop {
-            select! {
-                r = arma.recv_direct(), if open[0] => match r {
-                    Ok(a) => last_arma = a.into(),
-                    Err(RecvError::Closed) => open[0] = false,
-                    Err(RecvError::Overflowed(_)) => continue,
-                },
-                r = mean.recv_direct(), if open[1] => match r {
-                    Ok(m) => last_mean = m.into(),
-                    Err(RecvError::Closed) => open[1] = false,
-                    Err(RecvError::Overflowed(_)) => continue,
-                },
-                r = samples.recv_direct(), if open[2] => match r {
-                    Ok(s) => last_samples = s.into(),
-                    Err(RecvError::Closed) => open[2] = false,
-                    Err(RecvError::Overflowed(_)) => continue,
-                },
-                _ = ctx.cancel.cancelled() => return,
-            }
-            if open == [false; 3] {
-                return;
+            let at = pending.as_ref().map(|s| s.posted_at);
+            let has_arma = at.is_some_and(|at| {
+                last_arma
+                    .as_ref()
+                    .is_some_and(|a| bucket(a.posted_at) == bucket(at))
+            });
+            let has_mean =
+                at.is_some_and(|at| last_mean.as_ref().is_some_and(|m| m.posted_at == at));
+
+            if !(has_arma && has_mean) {
+                // end of a replay: nothing left that could complete a sample
+                let is_done = match at {
+                    None => !open[2],
+                    Some(_) => (!has_arma && !open[0]) || (!has_mean && !open[1]),
+                };
+                if is_done {
+                    return;
+                }
+
+                // A signal that has caught up is held, its successor belongs to
+                // the next sample. Live, a newer sample replaces the pending
+                // one; a replay waits instead.
+                let is_sync = ctx.is_sync.load(Ordering::Relaxed);
+                select! {
+                    r = arma.recv_direct(), if open[0] && !has_arma => match r {
+                        Ok(a) => last_arma = a.into(),
+                        Err(RecvError::Closed) => open[0] = false,
+                        Err(RecvError::Overflowed(_)) => {}
+                    },
+                    r = mean.recv_direct(), if open[1] && !has_mean => match r {
+                        Ok(m) => last_mean = m.into(),
+                        Err(RecvError::Closed) => open[1] = false,
+                        Err(RecvError::Overflowed(_)) => {}
+                    },
+                    r = samples.recv_direct(), if open[2] && !(is_sync && at.is_some()) => match r {
+                        Ok(s) => {
+                            if let Some(at) = at {
+                                warn!(
+                                    "derive_candidates: skipped {at}, outdated signals (arma {}, mean {})",
+                                    if has_arma { "ok" } else { "missing" },
+                                    if has_mean { "ok" } else { "missing" },
+                                );
+                            }
+                            pending = s.into();
+                        }
+                        Err(RecvError::Closed) => open[2] = false,
+                        Err(RecvError::Overflowed(_)) => {}
+                    },
+                    _ = ctx.cancel.cancelled() => return,
+                }
+                continue;
             }
 
-            let Some(arma) = last_arma.as_ref() else {
+            let (Some(arma), Some(mean), Some(samples)) =
+                (last_arma.as_ref(), last_mean.as_ref(), pending.take())
+            else {
                 continue;
             };
-            let Some(mean) = last_mean.as_ref() else {
-                continue;
-            };
-            let Some(samples) = last_samples.as_ref() else {
-                continue;
-            };
-
-            // a signal is refreshed every refit, anything older is outdated
-            let outdated = |at: DateTime<Utc>, refit: Duration| {
-                (samples.posted_at - at)
-                    .to_std()
-                    .is_ok_and(|age| age > refit)
-            };
-            let analysis = &ctx.config.analysis;
-            if outdated(arma.posted_at, analysis.arma_window.refit) {
-                warn!(
-                    "derive_candidates: arma signal from {} is outdated at {}",
-                    arma.posted_at, samples.posted_at
-                );
-            }
-            if outdated(mean.posted_at, analysis.timescale) {
-                warn!(
-                    "derive_candidates: mean signal from {} is outdated at {}",
-                    mean.posted_at, samples.posted_at
-                );
-            }
 
             let mut out = HashMap::with_capacity(samples.len());
 
@@ -910,7 +932,10 @@ fn derive_candidates(
                 );
             }
 
-            let out = Sample { posted_at: samples.posted_at, sample: out };
+            let out = Sample {
+                posted_at: samples.posted_at,
+                sample: out,
+            };
 
             tx.set_overflow(!ctx.is_sync.load(Ordering::Relaxed));
             let _ = tx.broadcast(Arc::new(out)).await;
@@ -1044,9 +1069,14 @@ struct Basis {
 
 impl Basis {
     /// Basis, spreads and round-trip cost (all in bps) of one spot/futures
-    /// book pair. Without a `pair` (no fees known) the cost is 0. `None` if
-    /// either mid is not positive.
-    fn new(spot: &Book, fut: &Book, pair: Option<&Pair>, spread_capture: f64) -> Option<Self> {
+    /// book pair. `None` if either mid is not positive.
+    fn new(
+        spot: &Book,
+        fut: &Book,
+        spot_fee: Fee,
+        fut_fee: Fee,
+        spread_capture: f64,
+    ) -> Option<Self> {
         let bps = Decimal::from(10_000);
         let two = Decimal::from(2);
 
@@ -1062,18 +1092,14 @@ impl Basis {
 
         // the maker leg prices at mid + spread * (capture - 0.5),
         // so its cost is spread / 2 * (1 - 2 * capture)
-        let cost = match pair {
-            None => 0.0,
-            Some(pair) if spot_spread > fut_spread => {
-                fut_spread / 2.0 + fee_bps(pair.futures.taker_fee)
-                    - spot_spread / 2.0 * (1.0 - 2.0 * spread_capture)
-                    + fee_bps(pair.spot.maker_fee)
-            }
-            Some(pair) => {
-                spot_spread / 2.0 + fee_bps(pair.spot.taker_fee)
-                    - fut_spread / 2.0 * (1.0 - 2.0 * spread_capture)
-                    + fee_bps(pair.futures.maker_fee)
-            }
+        let cost = if spot_spread > fut_spread {
+            fut_spread / 2.0 + fee_bps(fut_fee.taker)
+                - spot_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                + fee_bps(spot_fee.maker)
+        } else {
+            spot_spread / 2.0 + fee_bps(spot_fee.taker)
+                - fut_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                + fee_bps(fut_fee.maker)
         };
 
         Some(Basis {
@@ -1143,7 +1169,8 @@ fn derive_basis_samples(
                         univ.iter()
                             .filter_map(|(a, pair)| {
                                 let (spot, fut) = bbo.get(a)?;
-                                Some((*a, Basis::new(spot, fut, Some(pair), spread_capture)?))
+                                let (sf, ff) = (pair.spot.fee, pair.futures.fee);
+                                Some((*a, Basis::new(spot, fut, sf, ff, spread_capture)?))
                             })
                             .collect::<HashMap<_, _>>()
                     };
@@ -1361,6 +1388,8 @@ async fn live(config: Configuration) -> Result<()> {
         "pq/",
         cfg.timescale,
         cfg.arma_window.max.max(cfg.mean_window),
+        None,
+        None,
     );
     let samples = derive_combined_samples(ctx.clone(), history, live);
 
@@ -1378,7 +1407,14 @@ async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
     let ctx: ContextRef = Context::new(config).into();
     let cfg = &ctx.config.analysis;
 
-    let mut history = load_parquet_samples(ctx.clone(), dir, cfg.timescale, None);
+    let mut history = load_parquet_samples(
+        ctx.clone(),
+        dir,
+        cfg.timescale,
+        None,
+        ctx.config.test.spot_fee(),
+        ctx.config.test.future_fee(),
+    );
 
     // replay only: every stage applies backpressure, nothing is dropped
     ctx.is_sync.store(true, Ordering::Relaxed);
@@ -1392,14 +1428,79 @@ async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
         }
     });
 
-    let candidates = analysis(ctx.clone(), samples);
-    let drain = drain_candidates(candidates);
+    let mut candidates = analysis(ctx.clone(), samples);
+    let max_open = ctx.config.risk.max_open_positions;
 
-    // the pipeline closes stage by stage once the replay is exhausted
-    select! {
-        r = drain => r?,
-        r = tokio::signal::ctrl_c() => r?,
+    // long spot, short futures: earns the fall in basis, pays cost both ways
+    let profit = |entry: &Basis, exit: &Basis| entry.basis - exit.basis - entry.cost - exit.cost;
+
+    let mut open = HashMap::<Asset, Basis>::default();
+    let mut last: Option<Arc<Sample<Candidate>>> = None;
+    let mut pnl = 0.0;
+    let mut closed = 0;
+
+    loop {
+        // each candidate carries the basis it was scored with
+        let candidates = select! {
+            c = candidates.recv_direct() => match c {
+                Ok(c) => c,
+                Err(RecvError::Overflowed(_)) => continue,
+                Err(RecvError::Closed) => break,
+            },
+            r = tokio::signal::ctrl_c() => {
+                r?;
+                break;
+            }
+        };
+
+        let mut want = candidates
+            .iter()
+            .filter(|(_, c)| c.is_eligible)
+            .collect::<Vec<_>>();
+        want.sort_by(|(_, x), (_, y)| y.score.total_cmp(&x.score));
+        want.truncate(max_open);
+
+        let have = open.keys().copied().collect::<Vec<_>>();
+        for a in have {
+            if want.iter().any(|(w, _)| **w == a) {
+                continue;
+            }
+            let Some(c) = candidates.get(&a) else {
+                warn!("close position: no price data for {a}");
+                continue;
+            };
+            let e = open.remove(&a).expect("open position");
+            let p = profit(&e, &c.basis);
+
+            info!("{}: close {a} with {p:.1} bps", candidates.posted_at);
+            pnl += p;
+            closed += 1;
+        }
+
+        for (a, c) in want {
+            // positions that could not be closed still take up a slot
+            if open.len() >= max_open {
+                break;
+            }
+            if !open.contains_key(a) {
+                info!("{}: open {a} at {:.1} bps", candidates.posted_at, c.basis.basis);
+                open.insert(*a, c.basis.clone());
+            }
+        }
+
+        last = Some(candidates);
     }
+
+    let unrealized = last.map_or(0.0, |l| {
+        open.iter()
+            .filter_map(|(a, e)| Some(profit(e, &l.get(a)?.basis)))
+            .sum::<f64>()
+    });
+    info!(
+        "backtest: {closed} closed with {pnl:.1} bps, {} open with {unrealized:.1} bps",
+        open.len()
+    );
+
     ctx.cancel.cancel();
 
     Ok(())
@@ -1412,25 +1513,36 @@ fn drain_candidates(
 ) -> JoinHandle<()> {
     spawn(async move {
         while let Ok(c) = candidates.recv_direct().await {
-            // eligible first, then by score descending, NaN scores last
+            // by score descending, NaN scores last
             let mut all = c.iter().collect::<Vec<_>>();
             all.sort_by(|(_, x), (_, y)| {
-                y.is_eligible
-                    .cmp(&x.is_eligible)
-                    .then(x.score.is_nan().cmp(&y.score.is_nan()))
+                x.score
+                    .is_nan()
+                    .cmp(&y.score.is_nan())
                     .then(y.score.total_cmp(&x.score))
             });
 
-            let eligible = all.iter().filter(|(_, c)| c.is_eligible).count();
-            let list = all
-                .iter()
-                .map(|(a, c)| format!("{a}:{:.1}{}", c.score, if c.is_eligible { "+" } else { "-" }))
-                .collect::<Vec<_>>()
-                .join(" ");
-            debug!(
-                "candidates at {}: {eligible}/{} eligible: {list}",
+            let list = |is_eligible: bool| {
+                all.iter()
+                    .filter(|(_, c)| c.is_eligible == is_eligible)
+                    .map(|(a, c)| format!("{a}:{:.1}", c.score))
+                    .collect::<Vec<_>>()
+            };
+            let (eligible, rejected) = (list(true), list(false));
+
+            info!(
+                "eligible at {}: {}/{}: {}",
                 c.posted_at,
-                all.len()
+                eligible.len(),
+                all.len(),
+                eligible.join(" ")
+            );
+            debug!(
+                "not eligible at {}: {}/{}: {}",
+                c.posted_at,
+                rejected.len(),
+                all.len(),
+                rejected.join(" ")
             );
         }
     })

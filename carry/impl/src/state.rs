@@ -201,24 +201,34 @@ impl From<i32> for MarketMode {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
-pub enum Fee {
+/// Currency a fee is charged in.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy)]
+pub enum FeeCurrency {
     Received,
+    #[default]
     Quote,
     ItchyAndScratchyMoney, // MX, KCS
 }
 
-impl From<i32> for Fee {
+impl From<i32> for FeeCurrency {
     fn from(value: i32) -> Self {
         use events::market::entry::Fee as Fee_;
 
         match Fee_::try_from(value).ok() {
-            Some(Fee_::UnspecifiedFee) | None => Fee::Received,
-            Some(Fee_::Base) => Fee::Received,
-            Some(Fee_::Quote) => Fee::Quote,
-            Some(Fee_::ItchyAndScratchyMoney) => Fee::ItchyAndScratchyMoney,
+            Some(Fee_::UnspecifiedFee) | None => FeeCurrency::Received,
+            Some(Fee_::Base) => FeeCurrency::Received,
+            Some(Fee_::Quote) => FeeCurrency::Quote,
+            Some(Fee_::ItchyAndScratchyMoney) => FeeCurrency::ItchyAndScratchyMoney,
         }
     }
+}
+
+/// Maker/taker rates as fractions of the notional. Defaults to no fees.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy)]
+pub struct Fee {
+    pub currency: FeeCurrency,
+    pub maker: Decimal,
+    pub taker: Decimal,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -227,10 +237,7 @@ pub struct Market {
     pub mode: MarketMode,
     pub network: NetworkMode,
 
-    // fee
     pub fee: Fee,
-    pub maker_fee: Decimal,
-    pub taker_fee: Decimal,
 
     // trade size
     pub min_lot: Decimal,        // in base units (multiplier applied)
@@ -245,9 +252,11 @@ impl Market {
             instrument: mkt.instrument.as_str().into(),
             mode: mkt.state.into(),
             network: net.state.into(),
-            fee: mkt.fee.into(),
-            maker_fee: Decimal::from_str(&mkt.maker_fee)?,
-            taker_fee: Decimal::from_str(&mkt.taker_fee)?,
+            fee: Fee {
+                currency: mkt.fee.into(),
+                maker: Decimal::from_str(&mkt.maker_fee)?,
+                taker: Decimal::from_str(&mkt.taker_fee)?,
+            },
             min_lot: Decimal::from_str(&mkt.minimum_lot)?,
             lot_increment: Decimal::from_str(&mkt.lot_increment)?,
             min_notational: Decimal::from_str(&mkt.minimum_notational)?,
