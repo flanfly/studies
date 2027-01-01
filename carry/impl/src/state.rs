@@ -1,6 +1,8 @@
 use std::{cmp, fmt};
 use std::{convert::From, str::FromStr};
 
+use chrono::{DateTime, Utc};
+
 use anyhow::{Result, bail};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
@@ -330,24 +332,32 @@ impl Leg {
 
 #[derive(PartialEq, Eq, Clone)]
 pub struct Book {
+    pub observed_at: DateTime<Utc>,
     pub bid: Decimal,
     pub bid_qty: Decimal, // base units
     pub ask: Decimal,
     pub ask_qty: Decimal, // base units
 
+    // last trade
     pub last: Decimal,
+    pub last_ts: Option<DateTime<Utc>>,
     pub last_qty: Decimal, // base units
 }
 
 impl TryFrom<events::Quote> for Book {
     type Error = anyhow::Error;
     fn try_from(q: events::Quote) -> Result<Self> {
+        let Some(observed_at) = DateTime::from_timestamp_millis(q.sent_at as i64) else {
+            bail!("quote sent_at out of range: {}", q.sent_at);
+        };
         Ok(Book {
+            observed_at,
             bid: q.bid.parse()?,
             bid_qty: q.bid_qty.parse()?,
             ask: q.ask.parse()?,
             ask_qty: q.ask_qty.parse()?,
             last: Decimal::ZERO,
+            last_ts: None,
             last_qty: Decimal::ZERO,
         })
     }

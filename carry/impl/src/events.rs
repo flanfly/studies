@@ -1,4 +1,11 @@
-include!(concat!(env!("OUT_DIR"), "/events.rs"));
+pub mod v1 {
+    include!(concat!(env!("OUT_DIR"), "/events.v1.rs"));
+}
+pub mod v2 {
+    include!(concat!(env!("OUT_DIR"), "/events.v2.rs"));
+}
+
+pub use v2::*;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

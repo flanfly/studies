@@ -10,10 +10,13 @@ fn main() -> std::io::Result<()> {
 
     // 2. Your NEW, completely unrelated Protobuf generation
     let mut config_ev = prost_build::Config::new();
-    config_ev.default_package_filename("events_proto");
+    // One package per schema version: events.v1 -> events.v1.rs, etc.
     config_ev.type_attribute(".", "#[derive(serde::Serialize)]");
-    config_ev.compile_protos(&["proto/events.proto"], &["proto"])?;
-    println!("cargo:rerun-if-changed=proto/events.proto");
+    config_ev.compile_protos(
+        &["proto/events.v1.proto", "proto/events.v2.proto"],
+        &["proto"],
+    )?;
+    println!("cargo:rerun-if-changed=proto");
 
     Ok(())
 }

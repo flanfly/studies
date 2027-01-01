@@ -35,6 +35,9 @@ prost = "0.14.4"
 axum = { version = "0.8.9", features = ["ws"] }
 rust_decimal = "1.43.0"
 ustr = "1.1.0"
+async-broadcast = "0.7.2"
+arrow = { version = "60.3.0", default-features = false }
+parquet = { version = "60.3.0", default-features = false, features = ["arrow", "zstd"] }
 
 [build-dependencies]
 prost-build = "0.14.4"
