@@ -193,7 +193,7 @@ async fn subscribe_kucoin_bbo_batch(
                     };
 
                     let now = Utc::now();
-                    let q = Quote::from_kucoin(now, p.clone(), key.as_str().into(), ev);
+                    let q = Quote::from_kucoin(now, p.clone(), p.futures.instrument, ev);
                     if qtx.send(q).await.is_err() {
                         return Ok(());
                     }

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::io::Read;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,7 +29,7 @@ use tokio::fs;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{self, Instant, Interval, MissedTickBehavior};
+use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio::{select, spawn};
 use tokio_util::sync::CancellationToken;
 
@@ -48,8 +50,8 @@ use state::{Asset, Book, Instrument, Kind, Market, Pair, PairMode, Venue};
 mod config;
 
 mod loaders;
-use loaders::pq::load_parquet_samples;
 use config::Configuration;
+use loaders::pq::load_parquet_samples;
 
 pub struct Context {
     pub config: Configuration,
@@ -87,6 +89,11 @@ struct Cli {
 enum Command {
     /// Trade live
     Live,
+    /// Run the analysis on recorded data
+    Test {
+        /// Directory with the recordings [default: record.directory]
+        dir: Option<PathBuf>,
+    },
     /// Record events for backtesting
     #[command(alias = "rec")]
     Record,
@@ -136,6 +143,7 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Live => live(config).await,
+        Command::Test { dir } => test(dir, config).await,
         Command::Record => record(config).await,
         Command::Convert => convert(config).await,
     }
@@ -666,8 +674,8 @@ fn derive_windowed<E: Estimator>(
     ctx: ContextRef,
     refit: Duration,
     winsz: usize,
-    mut samples: async_broadcast::Receiver<Arc<Sample>>,
-) -> async_broadcast::Receiver<Arc<HashMap<Asset, E::Signal>>> {
+    mut samples: async_broadcast::Receiver<Arc<Sample<Basis>>>,
+) -> async_broadcast::Receiver<Arc<Sample<E::Signal>>> {
     let (mut tx, rx) = broadcast(1);
 
     let scale = ctx.config.analysis.timescale.as_secs() as i64;
@@ -697,16 +705,17 @@ fn derive_windowed<E: Estimator>(
                     };
 
                     let sample = samples.posted_at.timestamp() / scale;
-                    if sample < last_sample.unwrap_or(sample) { continue; }
+                    if last_sample.is_some_and(|l| sample <= l) { continue; }
 
-                    inf.skip(cmp::max(sample - last_sample.unwrap_or_default() - 1, 0));
+                    inf.skip(last_sample.map_or(0, |l| sample - l - 1) as u64);
                     last_sample = sample.into();
 
                     let have = inf.index.keys().collect::<HashSet<_>>();
-                    let want = samples.basis.keys().collect::<HashSet<_>>();
+                    let want = samples.keys().collect::<HashSet<_>>();
 
-                    if have != want {
-                        inf = Inference::new(winsz, want.into_iter().copied().collect::<Vec<_>>().as_slice(), inf);
+                    if want.difference(&have).next().is_some() {
+                        let assets = want.union(&have).copied().copied().collect::<Vec<_>>();
+                        inf = Inference::new(winsz, &assets, inf);
                     }
 
                     let by_lane = inf.by_lane();
@@ -720,7 +729,7 @@ fn derive_windowed<E: Estimator>(
                                 continue;
                             }
 
-                            if let Some(b) = samples.basis.get(&a) {
+                            if let Some(b) = samples.get(&a) {
                                 yv[i].replace(l, b.basis);
                                 ts = ts.unwrap_or(b.observed_at).max(b.observed_at).into();
                             }
@@ -731,7 +740,9 @@ fn derive_windowed<E: Estimator>(
 
                     let bucket = samples.posted_at.timestamp() / refit.as_secs() as i64;
                     if bucket > last_bucket {
-                        js.spawn(inf.fit(ctx.clone()));
+                        let posted_at = samples.posted_at;
+                        let ctx = ctx.clone();
+                        js.spawn(async move { (posted_at, inf.fit(ctx).await) });
                         last_bucket=bucket;
                     } else {
                         infer = Some(inf);
@@ -739,7 +750,7 @@ fn derive_windowed<E: Estimator>(
                 },
 
                 Some(r) = js.join_next() => {
-                    let Ok(inf) = r else {
+                    let Ok((posted_at, inf)) = r else {
                         error!("infer panicked");
 
                         infer = Inference::<E>::new(winsz, &[], None).into();
@@ -758,7 +769,7 @@ fn derive_windowed<E: Estimator>(
                     }
 
                     tx.set_overflow(!ctx.is_sync.load(Ordering::Relaxed));
-                    let _ = tx.broadcast(Arc::new(out)).await;
+                    let _ = tx.broadcast(Arc::new(Sample { posted_at, sample: out })).await;
                     infer = Some(inf);
                 }
             }
@@ -771,13 +782,26 @@ fn derive_windowed<E: Estimator>(
     rx
 }
 
-fn derive_positions(
+/// One asset as seen by selection: its latest basis, the signals it was
+/// judged with, whether it passes all filters and its score (basis deviation
+/// from the mean net of round-trip cost, in bps; NaN without a mean).
+#[derive(Clone)]
+struct Candidate {
+    basis: Basis,
+    arma: Option<ArmaSignal>,
+    mean: Option<MeanSignal>,
+
+    is_eligible: bool,
+    score: f64,
+}
+
+fn derive_candidates(
     ctx: ContextRef,
-    mut arma: async_broadcast::Receiver<Arc<HashMap<Asset, ArmaSignal>>>,
-    mut mean: async_broadcast::Receiver<Arc<HashMap<Asset, MeanSignal>>>,
-    mut samples: async_broadcast::Receiver<Arc<HashMap<Asset, Basis>>>,
-) -> async_broadcast::Receiver<Arc<Vec<Asset>>> {
-    let (tx, rx) = broadcast(1);
+    mut arma: async_broadcast::Receiver<Arc<Sample<ArmaSignal>>>,
+    mut mean: async_broadcast::Receiver<Arc<Sample<MeanSignal>>>,
+    mut samples: async_broadcast::Receiver<Arc<Sample<Basis>>>,
+) -> async_broadcast::Receiver<Arc<Sample<Candidate>>> {
+    let (mut tx, rx) = broadcast(1);
 
     spawn(async move {
         let cfg = &ctx.config.selection;
@@ -786,76 +810,110 @@ fn derive_positions(
         let mut last_mean = None;
         let mut last_samples = None;
 
+        // stop once all inputs are closed (end of a replay)
+        let mut open = [true; 3];
+
         loop {
             select! {
-                Ok(a) = arma.recv_direct() => last_arma = a.into(),
-                Ok(m) = mean.recv_direct() => last_mean = m.into(),
-                Ok(s) = samples.recv_direct() => last_samples = s.into(),
+                r = arma.recv_direct(), if open[0] => match r {
+                    Ok(a) => last_arma = a.into(),
+                    Err(RecvError::Closed) => open[0] = false,
+                    Err(RecvError::Overflowed(_)) => continue,
+                },
+                r = mean.recv_direct(), if open[1] => match r {
+                    Ok(m) => last_mean = m.into(),
+                    Err(RecvError::Closed) => open[1] = false,
+                    Err(RecvError::Overflowed(_)) => continue,
+                },
+                r = samples.recv_direct(), if open[2] => match r {
+                    Ok(s) => last_samples = s.into(),
+                    Err(RecvError::Closed) => open[2] = false,
+                    Err(RecvError::Overflowed(_)) => continue,
+                },
                 _ = ctx.cancel.cancelled() => return,
             }
-
-            let Some(arma) = last_arma else {
-                continue;
-            };
-            let Some(mean) = last_mean else {
-                continue;
-            };
-            let Some(samples) = last_samples else {
-                continue;
-            };
-
-            let mut want = Vec::<(Asset, f64)>::default();
-
-            for (a, basis) in samples.iter() {
-                if basis.basis.abs() > cfg.max_absolute_basis_bps {
-                    continue;
-                }
-                if basis.spot_spread > cfg.max_spread_bps || basis.fut_spread > cfg.max_spread_bps {
-                    continue;
-                }
-
-                let Some(arma) = arma.get(a) else {
-                    continue;
-                };
-                if !arma.warm || !arma.converged {
-                    continue;
-                }
-                if arma.phi + arma.theta < cfg.min_carryover {
-                    continue;
-                }
-                if !(0.0 < arma.phi && arma.phi < 1.0) {
-                    continue;
-                }
-
-                let Some(half_life) = arma.half_life else {
-                    continue;
-                };
-                if half_life < cfg.half_life.min
-                    || half_life > ctx.config.effective_max_half_life(arma.samples)
-                {
-                    continue;
-                }
-
-                let Some(mean) = mean.get(a) else {
-                    continue;
-                };
-                if !mean.warm {
-                    continue;
-                }
-
-                let dev = (basis.basis - mean.mean) - 2.0 * basis.cost;
-                if !(dev > 0.0) {
-                    continue;
-                }
-
-                want.push((*a, dev));
+            if open == [false; 3] {
+                return;
             }
 
-            want.sort_by_cached_key(|(_, d)| d.round() as i64);
-            let want = want.into_iter().map(|(a, _)| a).collect::<Vec<_>>();
+            let Some(arma) = last_arma.as_ref() else {
+                continue;
+            };
+            let Some(mean) = last_mean.as_ref() else {
+                continue;
+            };
+            let Some(samples) = last_samples.as_ref() else {
+                continue;
+            };
+
+            // a signal is refreshed every refit, anything older is outdated
+            let outdated = |at: DateTime<Utc>, refit: Duration| {
+                (samples.posted_at - at)
+                    .to_std()
+                    .is_ok_and(|age| age > refit)
+            };
+            let analysis = &ctx.config.analysis;
+            if outdated(arma.posted_at, analysis.arma_window.refit) {
+                warn!(
+                    "derive_candidates: arma signal from {} is outdated at {}",
+                    arma.posted_at, samples.posted_at
+                );
+            }
+            if outdated(mean.posted_at, analysis.timescale) {
+                warn!(
+                    "derive_candidates: mean signal from {} is outdated at {}",
+                    mean.posted_at, samples.posted_at
+                );
+            }
+
+            let mut out = HashMap::with_capacity(samples.len());
+
+            for (a, basis) in samples.iter() {
+                let mut is_eligible = true;
+
+                is_eligible &= basis.basis.abs() <= cfg.max_absolute_basis_bps;
+                is_eligible &= basis.spot_spread <= cfg.max_spread_bps
+                    && basis.fut_spread <= cfg.max_spread_bps;
+
+                let arma = arma.get(a);
+                is_eligible &= arma.is_some_and(|arma| {
+                    let half_life_ok = arma.half_life.is_some_and(|hl| {
+                        hl >= cfg.half_life.min
+                            && hl <= ctx.config.effective_max_half_life(arma.samples)
+                    });
+
+                    arma.warm
+                        && arma.converged
+                        && arma.phi + arma.theta >= cfg.min_carryover
+                        && 0.0 < arma.phi
+                        && arma.phi < 1.0
+                        && half_life_ok
+                });
+
+                let mean = mean.get(a);
+                is_eligible &= mean.is_some_and(|mean| mean.warm);
+
+                let score = mean.map_or(f64::NAN, |mean| {
+                    (basis.basis - mean.mean) - 2.0 * basis.cost
+                });
+                is_eligible &= score > 0.0;
+
+                out.insert(
+                    *a,
+                    Candidate {
+                        basis: basis.clone(),
+                        arma: arma.cloned(),
+                        mean: mean.cloned(),
+                        is_eligible,
+                        score,
+                    },
+                );
+            }
+
+            let out = Sample { posted_at: samples.posted_at, sample: out };
 
             tx.set_overflow(!ctx.is_sync.load(Ordering::Relaxed));
-            tx.send(Arc::new(want));
+            let _ = tx.broadcast(Arc::new(out)).await;
         }
     });
 
@@ -864,11 +922,11 @@ fn derive_positions(
 
 fn sink_events(
     ctx: ContextRef,
-    nets: Vec<async_broadcast::Receiver<events::Network>>,
-    mkts: Vec<async_broadcast::Receiver<events::Market>>,
+    nets: Vec<watch::Receiver<events::Network>>,
+    mkts: Vec<watch::Receiver<events::Market>>,
     bbo: Vec<mpsc::Receiver<events::Quote>>,
 ) -> JoinHandle<Result<()>> {
-    fn from_watch<T>(rx: async_broadcast::Receiver<T>) -> BoxStream<'static, events::Event>
+    fn from_watch<T>(rx: watch::Receiver<T>) -> BoxStream<'static, events::Event>
     where
         T: Clone + Into<events::Event> + Send + Sync + 'static,
     {
@@ -975,6 +1033,7 @@ async fn new_file(directory: &Path) -> Result<(PathBuf, BufWriter<fs::File>)> {
     unreachable!()
 }
 
+#[derive(Clone)]
 struct Basis {
     observed_at: DateTime<Utc>,
     basis: f64,
@@ -983,23 +1042,83 @@ struct Basis {
     fut_spread: f64,
 }
 
-struct Sample {
+impl Basis {
+    /// Basis, spreads and round-trip cost (all in bps) of one spot/futures
+    /// book pair. Without a `pair` (no fees known) the cost is 0. `None` if
+    /// either mid is not positive.
+    fn new(spot: &Book, fut: &Book, pair: Option<&Pair>, spread_capture: f64) -> Option<Self> {
+        let bps = Decimal::from(10_000);
+        let two = Decimal::from(2);
+
+        let spot_mid = (spot.bid + spot.ask) / two;
+        let fut_mid = (fut.bid + fut.ask) / two;
+        if spot_mid <= Decimal::ZERO || fut_mid <= Decimal::ZERO {
+            return None;
+        }
+
+        let spot_spread = ((spot.ask - spot.bid) / spot_mid * bps).as_f64();
+        let fut_spread = ((fut.ask - fut.bid) / fut_mid * bps).as_f64();
+        let basis = ((fut_mid - spot_mid) / spot_mid * bps).as_f64();
+
+        // the maker leg prices at mid + spread * (capture - 0.5),
+        // so its cost is spread / 2 * (1 - 2 * capture)
+        let cost = match pair {
+            None => 0.0,
+            Some(pair) if spot_spread > fut_spread => {
+                fut_spread / 2.0 + fee_bps(pair.futures.taker_fee)
+                    - spot_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                    + fee_bps(pair.spot.maker_fee)
+            }
+            Some(pair) => {
+                spot_spread / 2.0 + fee_bps(pair.spot.taker_fee)
+                    - fut_spread / 2.0 * (1.0 - 2.0 * spread_capture)
+                    + fee_bps(pair.futures.maker_fee)
+            }
+        };
+
+        Some(Basis {
+            observed_at: spot.observed_at.max(fut.observed_at),
+            basis,
+            cost,
+            spot_spread,
+            fut_spread,
+        })
+    }
+}
+
+struct Sample<T> {
     posted_at: DateTime<Utc>,
-    basis: HashMap<Asset, Basis>,
+    sample: HashMap<Asset, T>,
+}
+
+impl<T> Deref for Sample<T> {
+    type Target = HashMap<Asset, T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sample
+    }
 }
 
 fn derive_basis_samples(
     ctx: ContextRef,
-    mut timescale: Interval,
+    timescale: Duration,
     mut univ: watch::Receiver<HashMap<Asset, Pair>>,
     mut bbo: watch::Receiver<HashMap<Asset, (Book, Book)>>,
-) -> async_broadcast::Receiver<Arc<Sample>> {
+) -> async_broadcast::Receiver<Arc<Sample<Basis>>> {
     let (tx, rx) = broadcast(1);
 
-    timescale.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // tick on the timescale grid, so the sample stamped `t` holds the books as
+    // of `t`, the same as the recorded samples
+    let ts = timescale.as_millis() as i64;
+    let now = Utc::now().timestamp_millis();
+    let next = (now.div_euclid(ts) + 1) * ts;
+    let mut clock = time::interval_at(
+        Instant::now() + Duration::from_millis((next - now) as u64),
+        timescale,
+    );
+    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     spawn(async move {
-        let bps = Decimal::from(10_000);
         let spread_capture = ctx.config.execution.spread_capture;
 
         loop {
@@ -1008,53 +1127,28 @@ fn derive_basis_samples(
                 Err(_) = bbo.changed() => return,
                 _ = ctx.cancel.cancelled() => return,
 
-                ts = timescale.tick() => {
-                    let bbo = bbo.borrow();
-                    let univ = univ.borrow();
+                _ = clock.tick() => {
+                    // the tick fires at (or just after) a boundary, snap to it
+                    let now = Utc::now().timestamp_millis();
+                    let Some(posted_at) =
+                        DateTime::from_timestamp_millis((now + ts / 2).div_euclid(ts) * ts)
+                    else {
+                        continue;
+                    };
 
-                    tx.send_modify(|m| {
-                        for (a, pair) in univ.iter() {
-                            let Some((spot, fut)) = bbo.get(a) else {
-                                continue;
-                            };
+                    let basis = {
+                        let bbo = bbo.borrow();
+                        let univ = univ.borrow();
 
-                            let spot_mid = (spot.bid + spot.ask) / Decimal::from(2);
-                            let fut_mid = (fut.bid + fut.ask) / Decimal::from(2);
+                        univ.iter()
+                            .filter_map(|(a, pair)| {
+                                let (spot, fut) = bbo.get(a)?;
+                                Some((*a, Basis::new(spot, fut, Some(pair), spread_capture)?))
+                            })
+                            .collect::<HashMap<_, _>>()
+                    };
 
-                            let spot_spread =
-                                ((spot.ask - spot.bid) / spot_mid * bps).as_f64();
-                            let fut_spread =
-                                ((fut.ask - fut.bid) / fut_mid * bps).as_f64();
-                            let basis =
-                                ((fut_mid - spot_mid) / spot_mid * bps).as_f64();
-
-
-                            // the maker leg prices at mid + spread * (capture - 0.5),
-                            // so its cost is spread / 2 * (1 - 2 * capture)
-                            let cost = if spot_spread > fut_spread {
-                                fut_spread / 2.0 + fee_bps(pair.futures.taker_fee)
-                                    - spot_spread / 2.0 * (1.0 - 2.0 * spread_capture)
-                                    + fee_bps(pair.spot.maker_fee)
-                            } else {
-                                spot_spread / 2.0 + fee_bps(pair.spot.taker_fee)
-                                    - fut_spread / 2.0 * (1.0 - 2.0 * spread_capture)
-                                    + fee_bps(pair.futures.maker_fee)
-                            };
-
-                            let b = Basis{
-                                observed_at: max(spot.observed_at, fut.observed_at);
-                                basis,
-                                cost,
-                                spot_spread,
-                                fut_spread,
-                            };
-
-                            m.basis.insert(*a, b);
-                        }
-
-                        m.basis.retain(|k,_| univ.contains_key(k));
-                        m.posted_at = ts;
-                    });
+                    let _ = tx.broadcast(Arc::new(Sample { posted_at, sample: basis })).await;
                 },
             }
         }
@@ -1167,9 +1261,9 @@ async fn record(config: Configuration) -> Result<()> {
 
 fn derive_combined_samples(
     ctx: ContextRef,
-    mut history: mpsc::Receiver<Arc<Sample>>,
-    mut live: async_broadcast::Receiver<Arc<Sample>>,
-) -> async_broadcast::Receiver<Arc<Sample>> {
+    mut history: mpsc::Receiver<Arc<Sample<Basis>>>,
+    mut live: async_broadcast::Receiver<Arc<Sample<Basis>>>,
+) -> async_broadcast::Receiver<Arc<Sample<Basis>>> {
     let (mut tx, rx) = broadcast(1);
     let (ltx, mut lrx) = mpsc::unbounded_channel();
 
@@ -1198,6 +1292,8 @@ fn derive_combined_samples(
             return;
         };
 
+        // prefill: every stage downstream applies backpressure
+        ctx.is_sync.store(true, Ordering::Relaxed);
         tx.set_overflow(false);
         loop {
             select! {
@@ -1213,6 +1309,7 @@ fn derive_combined_samples(
             }
         }
 
+        ctx.is_sync.store(false, Ordering::Relaxed);
         tx.set_overflow(true);
         if tx.broadcast(first).await.is_err() {
             return;
@@ -1258,21 +1355,92 @@ async fn live(config: Configuration) -> Result<()> {
     // core data
     let cfg = &ctx.config.analysis;
 
-    let live = derive_basis_samples(
-        ctx.clone(),
-        time::interval(cfg.timescale),
-        univ.clone(),
-        bbo.clone(),
-    );
+    let live = derive_basis_samples(ctx.clone(), cfg.timescale, univ.clone(), bbo.clone());
     let history = load_parquet_samples(
         ctx.clone(),
-        univ.clone(),
         "pq/",
         cfg.timescale,
         cfg.arma_window.max.max(cfg.mean_window),
     );
     let samples = derive_combined_samples(ctx.clone(), history, live);
 
+    let candidates = analysis(ctx.clone(), samples);
+    drain_candidates(candidates);
+
+    tokio::signal::ctrl_c().await?;
+    ctx.cancel.cancel();
+
+    Ok(())
+}
+
+async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
+    let dir = dir.unwrap_or_else(|| config.record.directory.clone());
+    let ctx: ContextRef = Context::new(config).into();
+    let cfg = &ctx.config.analysis;
+
+    let mut history = load_parquet_samples(ctx.clone(), dir, cfg.timescale, None);
+
+    // replay only: every stage applies backpressure, nothing is dropped
+    ctx.is_sync.store(true, Ordering::Relaxed);
+    let (mut tx, samples) = broadcast(1);
+    tx.set_overflow(false);
+    spawn(async move {
+        while let Some(s) = history.recv().await {
+            if tx.broadcast(s).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let candidates = analysis(ctx.clone(), samples);
+    let drain = drain_candidates(candidates);
+
+    // the pipeline closes stage by stage once the replay is exhausted
+    select! {
+        r = drain => r?,
+        r = tokio::signal::ctrl_c() => r?,
+    }
+    ctx.cancel.cancel();
+
+    Ok(())
+}
+
+// placeholder consumer until the order FSM exists: during prefill
+// derive_candidates blocks on a full channel otherwise
+fn drain_candidates(
+    mut candidates: async_broadcast::Receiver<Arc<Sample<Candidate>>>,
+) -> JoinHandle<()> {
+    spawn(async move {
+        while let Ok(c) = candidates.recv_direct().await {
+            // eligible first, then by score descending, NaN scores last
+            let mut all = c.iter().collect::<Vec<_>>();
+            all.sort_by(|(_, x), (_, y)| {
+                y.is_eligible
+                    .cmp(&x.is_eligible)
+                    .then(x.score.is_nan().cmp(&y.score.is_nan()))
+                    .then(y.score.total_cmp(&x.score))
+            });
+
+            let eligible = all.iter().filter(|(_, c)| c.is_eligible).count();
+            let list = all
+                .iter()
+                .map(|(a, c)| format!("{a}:{:.1}{}", c.score, if c.is_eligible { "+" } else { "-" }))
+                .collect::<Vec<_>>()
+                .join(" ");
+            debug!(
+                "candidates at {}: {eligible}/{} eligible: {list}",
+                c.posted_at,
+                all.len()
+            );
+        }
+    })
+}
+
+fn analysis(
+    ctx: ContextRef,
+    samples: async_broadcast::Receiver<Arc<Sample<Basis>>>,
+) -> async_broadcast::Receiver<Arc<Sample<Candidate>>> {
+    let cfg = &ctx.config.analysis;
     // signal derivation
     let dev = derive_windowed::<ArmaEstimator>(
         ctx.clone(),
@@ -1288,83 +1456,78 @@ async fn live(config: Configuration) -> Result<()> {
     );
 
     // kucoin, mexc
-    let targets = derive_positions(ctx.clone(), dev, avg, samples);
+    derive_candidates(ctx.clone(), dev, avg, samples)
+}
+/*
+let kc_exec: mpsc::Receiver<Event> = subscribe_kucoin_execution(tickers, cancel);
+let mc_exec: mpsc::Receiver<Event> = subscribe_mexc_execution(tickers, cancel);
 
-    /*
-    let kc_exec: mpsc::Receiver<Event> = subscribe_kucoin_execution(tickers, cancel);
-    let mc_exec: mpsc::Receiver<Event> = subscribe_mexc_execution(tickers, cancel);
+let order_clock = clock(StdDuration::from_millis(500));
+// kucoin, mexc
+let orders: watch::Receiver<HashMap<Pair, (Vec<Order>, Vec<Order>)>> =
+    derive_orders(kc_exec, mc_exec, order_clock);
+*/
 
-    let order_clock = clock(StdDuration::from_millis(500));
-    // kucoin, mexc
-    let orders: watch::Receiver<HashMap<Pair, (Vec<Order>, Vec<Order>)>> =
-        derive_orders(kc_exec, mc_exec, order_clock);
-    */
+/*
 
-    /*
+let (kucoin, mexc): (mpsc::Receiver<Command>, mpsc::Receiver<Command>) =
+    derive_commands(target, orders);
 
-    let (kucoin, mexc): (mpsc::Receiver<Command>, mpsc::Receiver<Command>) =
-        derive_commands(target, orders);
+send_kucoin_commands(kucoin);
+send_mexc_commands(kucoin);
 
-    send_kucoin_commands(kucoin);
-    send_mexc_commands(kucoin);
+let updates = derive_frontend_updates(bbo, basis, target, orders);
 
-    let updates = derive_frontend_updates(bbo, basis, target, orders);
+send_updates(updates);
 
-    send_updates(updates);
+// An empty source that is closed when Ctrl-C is received. Ending it
+// finalizes every downstream stage, so `live` can return.
+let strm = stream::pending().take_until(tokio::signal::ctrl_c());
+let strm = subscribe_exchange_state(exchange_update, strm);
+let strm = filter_pairs(strm);
+let strm = subscribe_bbo(strm);
+let strm = aggregate_quotes(timescale, strm);
+let strm = basis(strm);
+let strm = arma::<2, _>(timescale, strm);
+let strm = filter_signals(200.0, strm);
+let strm = simulate(holding, strm);
+let (strm, app) = serve(strm.boxed_local());
+let strm = persist("events/", 10_000_000, strm);
 
-    // An empty source that is closed when Ctrl-C is received. Ending it
-    // finalizes every downstream stage, so `live` can return.
-    let strm = stream::pending().take_until(tokio::signal::ctrl_c());
-    let strm = subscribe_exchange_state(exchange_update, strm);
-    let strm = filter_pairs(strm);
-    let strm = subscribe_bbo(strm);
-    let strm = aggregate_quotes(timescale, strm);
-    let strm = basis(strm);
-    let strm = arma::<2, _>(timescale, strm);
-    let strm = filter_signals(200.0, strm);
-    let strm = simulate(holding, strm);
-    let (strm, app) = serve(strm.boxed_local());
-    let strm = persist("events/", 10_000_000, strm);
+let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+let j = tokio::spawn(async move {
+    if let Err(e) = axum::serve(listener, app).await {
+        error!("serve failed: {e}");
+    }
+});
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
-    let j = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            error!("serve failed: {e}");
+let mut strm = pin!(strm);
+let mut clock = tokio::time::interval(StdDuration::from_secs(1));
+let mut events = 0;
+loop {
+    select! {
+        _ = clock.tick() => {
+            println!("{events} events/s");
+            events = 0;
         }
-    });
 
-    let mut strm = pin!(strm);
-    let mut clock = tokio::time::interval(StdDuration::from_secs(1));
-    let mut events = 0;
-    loop {
-        select! {
-            _ = clock.tick() => {
-                println!("{events} events/s");
-                events = 0;
-            }
-
-            ev = strm.next() => {
-                match ev {
-                    Some(Ok(_)) => events += 1,
-                    Some(Err(err)) => error!("stream error: {err}"),
-                    None => {
-                        info!("interrupted, streams finalized");
-                        break;
-                    }
+        ev = strm.next() => {
+            match ev {
+                Some(Ok(_)) => events += 1,
+                Some(Err(err)) => error!("stream error: {err}"),
+                None => {
+                    info!("interrupted, streams finalized");
+                    break;
                 }
             }
         }
     }
-
-    j.abort();*/
-
-    // Keep the runtime alive so the subscription tasks keep running until
-    // interrupted. Downstream stages finalize when `cancel` fires.
-    tokio::signal::ctrl_c().await?;
-    ctx.cancel.cancel();
-
-    Ok(())
 }
+
+j.abort();*/
+
+// Keep the runtime alive so the subscription tasks keep running until
+// interrupted. Downstream stages finalize when `cancel` fires.
 
 fn mkid() -> String {
     static ID: AtomicU64 = AtomicU64::new(1);

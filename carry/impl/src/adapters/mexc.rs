@@ -141,7 +141,7 @@ async fn subscribe_mexc_bbo_batch(
                         };
 
                         let now = Utc::now();
-                        let q = Quote::from_mexc(now, p.clone(), key.as_str().into(), ev);
+                        let q = Quote::from_mexc(now, p.clone(), p.spot.instrument, ev);
                         if qtx.send(q).await.is_err() {
                             return Ok(());
                         }
