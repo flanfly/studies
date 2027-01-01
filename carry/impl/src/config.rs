@@ -159,12 +159,16 @@ impl Default for Test {
 pub struct Risk {
     /// Most pairs held at the same time.
     pub max_open_positions: usize,
+    /// How long a position is held; also the time between rebalances.
+    #[serde(deserialize_with = "human_duration")]
+    pub holding_period: Duration,
 }
 
 impl Default for Risk {
     fn default() -> Self {
         Self {
-            max_open_positions: 10,
+            max_open_positions: 2,
+            holding_period: Duration::from_secs(10 * 60 * 60),
         }
     }
 }
@@ -266,7 +270,7 @@ pub struct Selection {
     /// Largest bid/ask spread (bps) allowed on either leg.
     #[serde(default = "default_max_spread_bps")]
     pub max_spread_bps: f64,
-    /// φ+θ: share of a one-bar shock that survives into the slow,
+    /// Smallest |φ+θ|: share of a one-bar shock that survives into the slow,
     /// mean-reverting component. Near 0 the AR and MA roots cancel (white
     /// noise) and φ is unidentified.
     #[serde(default = "default_min_carryover")]
@@ -341,6 +345,10 @@ impl Configuration {
         ensure!(!ts.is_zero(), "timescale must be positive");
         ensure!(!arma.refit.is_zero(), "arma_window.refit must be positive");
         ensure!(
+            !self.risk.holding_period.is_zero(),
+            "holding_period must be positive"
+        );
+        ensure!(
             mean <= arma.min,
             "mean_window ({}) must not exceed arma_window.min ({})",
             fmt(mean),
@@ -357,6 +365,7 @@ impl Configuration {
             ("arma_window.min", arma.min),
             ("arma_window.max", arma.max),
             ("arma_window.refit", arma.refit),
+            ("holding_period", self.risk.holding_period),
         ] {
             ensure!(
                 w.as_nanos() % ts.as_nanos() == 0,

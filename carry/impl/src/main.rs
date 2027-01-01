@@ -906,7 +906,7 @@ fn derive_candidates(
 
                     arma.warm
                         && arma.converged
-                        && arma.phi + arma.theta >= cfg.min_carryover
+                        && (arma.phi + arma.theta).abs() >= cfg.min_carryover
                         && 0.0 < arma.phi
                         && arma.phi < 1.0
                         && half_life_ok
@@ -1430,14 +1430,16 @@ async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
 
     let mut candidates = analysis(ctx.clone(), samples);
     let max_open = ctx.config.risk.max_open_positions;
+    let holding = ctx.config.risk.holding_period;
 
     // long spot, short futures: earns the fall in basis, pays cost both ways
     let profit = |entry: &Basis, exit: &Basis| entry.basis - exit.basis - entry.cost - exit.cost;
 
-    let mut open = HashMap::<Asset, Basis>::default();
+    let mut open = HashMap::<Asset, (DateTime<Utc>, Basis)>::default();
     let mut last: Option<Arc<Sample<Candidate>>> = None;
     let mut pnl = 0.0;
     let mut closed = 0;
+    let mut wins = 0;
 
     loop {
         // each candidate carries the basis it was scored with
@@ -1453,38 +1455,44 @@ async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
             }
         };
 
-        let mut want = candidates
-            .iter()
-            .filter(|(_, c)| c.is_eligible)
-            .collect::<Vec<_>>();
-        want.sort_by(|(_, x), (_, y)| y.score.total_cmp(&x.score));
-        want.truncate(max_open);
+        let now = candidates.posted_at;
 
-        let have = open.keys().copied().collect::<Vec<_>>();
-        for a in have {
-            if want.iter().any(|(w, _)| **w == a) {
-                continue;
+        // exit after the holding period, whatever the basis has done. Over a
+        // gap in the data that is the first sample after it.
+        open.retain(|a, (at, entry)| {
+            if (now - *at).to_std().is_ok_and(|held| held < holding) {
+                return true;
             }
-            let Some(c) = candidates.get(&a) else {
+            let Some(c) = candidates.get(a) else {
                 warn!("close position: no price data for {a}");
-                continue;
+                return true;
             };
-            let e = open.remove(&a).expect("open position");
-            let p = profit(&e, &c.basis);
+            let p = profit(entry, &c.basis);
 
-            info!("{}: close {a} with {p:.1} bps", candidates.posted_at);
+            info!("{now}: close {a} with {p:.1} bps, opened {at}");
             pnl += p;
             closed += 1;
-        }
+            wins += (p > 0.0) as usize;
+            false
+        });
 
-        for (a, c) in want {
+        // enter the top candidates, only on the holding period grid. An asset
+        // that was just closed is a new trade and pays its cost again.
+        if now.timestamp() % holding.as_secs() as i64 == 0 {
+            let mut want = candidates
+                .iter()
+                .filter(|(a, c)| c.is_eligible && !open.contains_key(*a))
+                .collect::<Vec<_>>();
+            want.sort_by(|(_, x), (_, y)| y.score.total_cmp(&x.score));
             // positions that could not be closed still take up a slot
-            if open.len() >= max_open {
-                break;
-            }
-            if !open.contains_key(a) {
-                info!("{}: open {a} at {:.1} bps", candidates.posted_at, c.basis.basis);
-                open.insert(*a, c.basis.clone());
+            want.truncate(max_open.saturating_sub(open.len()));
+
+            for (a, c) in want {
+                info!(
+                    "{now}: open {a} at {:.1} bps, score {:.1}",
+                    c.basis.basis, c.score
+                );
+                open.insert(*a, (now, c.basis.clone()));
             }
         }
 
@@ -1493,11 +1501,12 @@ async fn test(dir: Option<PathBuf>, config: Configuration) -> Result<()> {
 
     let unrealized = last.map_or(0.0, |l| {
         open.iter()
-            .filter_map(|(a, e)| Some(profit(e, &l.get(a)?.basis)))
+            .filter_map(|(a, (_, e))| Some(profit(e, &l.get(a)?.basis)))
             .sum::<f64>()
     });
     info!(
-        "backtest: {closed} closed with {pnl:.1} bps, {} open with {unrealized:.1} bps",
+        "backtest: {closed} closed with {pnl:.1} bps ({:.1} bps per trade, {wins} wins), {} open with {unrealized:.1} bps",
+        pnl / closed.max(1) as f64,
         open.len()
     );
 
