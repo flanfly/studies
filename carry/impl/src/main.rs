@@ -913,7 +913,11 @@ fn derive_candidates(
                 });
 
                 let mean = mean.get(a);
-                is_eligible &= mean.is_some_and(|mean| mean.warm);
+                // a pair whose usual basis is out of bounds is broken or in a
+                // squeeze, even if the basis is passing through the band now
+                is_eligible &= mean.is_some_and(|mean| {
+                    mean.warm && mean.mean.abs() <= cfg.max_absolute_basis_bps
+                });
 
                 let score = mean.map_or(f64::NAN, |mean| {
                     (basis.basis - mean.mean) - 2.0 * basis.cost

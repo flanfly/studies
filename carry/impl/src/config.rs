@@ -264,7 +264,8 @@ impl Default for Analysis {
 /// Selection policy, consumed by the trading-decision component.
 #[derive(Debug, Deserialize)]
 pub struct Selection {
-    /// Largest absolute basis (bps) allowed to enter.
+    /// Largest absolute basis (bps) allowed to enter, for both the current
+    /// basis and its mean over `mean_window`.
     #[serde(default = "default_max_absolute_basis_bps")]
     pub max_absolute_basis_bps: f64,
     /// Largest bid/ask spread (bps) allowed on either leg.
